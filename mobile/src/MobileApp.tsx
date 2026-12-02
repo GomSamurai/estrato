@@ -1,0 +1,329 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { soundEngine } from '../../src/engine/audio';
+import { clampCameraAnchorY, DEFAULT_MOBILE_CAMERA_ANCHOR_Y } from '../../src/engine/renderer';
+import { generateRandomSeedCode, getDailySeedCode } from '../../src/engine/rng';
+import {
+  applyRunResultToArchive,
+  canAffordBodyReconstruction,
+  loadArchive,
+  loadVisualSettings,
+  markCinematicSeen,
+  payBodyReconstruction,
+  recordBuiltElevator,
+  saveArchive,
+  saveVisualSettings,
+  selectOperatorChassis,
+} from '../../src/storage/archive';
+import { ArchiveSave, ChassisId, GameMode, RunSummary, TrialId, VisualSettings } from '../../src/types/game';
+import { loadHapticsEnabled, saveHapticsEnabled } from './haptics';
+import { MobileControlsSheet } from './components/MobileControlsSheet';
+import { MobileGameCanvas } from './components/MobileGameCanvas';
+import { MobileHub, MobileHubTab } from './components/MobileHub';
+import { MobileSplash } from './components/MobileSplash';
+import { MobileTitle } from './components/MobileTitle';
+import { CinematicIntro } from '../../src/components/CinematicIntro';
+
+type MobileScreen = 'SPLASH' | 'INTRO' | 'TITLE' | 'PLAYING' | 'HUB';
+
+export const MobileApp: React.FC = () => {
+  const [visualSettings, setVisualSettings] = useState<VisualSettings>(() => {
+    const loaded = loadVisualSettings();
+    return {
+      ...loaded,
+      cameraAnchorY: clampCameraAnchorY(loaded.cameraAnchorY, DEFAULT_MOBILE_CAMERA_ANCHOR_Y),
+    };
+  });
+  const [screen, setScreen] = useState<MobileScreen>(() => (visualSettings.skipIntro ? 'TITLE' : 'INTRO'));
+  const [hubInitialTab, setHubInitialTab] = useState<MobileHubTab>('SHOP');
+  const [mode, setMode] = useState<GameMode>('CAMPAIGN');
+  const [seed, setSeed] = useState<string>(() => generateRandomSeedCode());
+  const [isDaily, setIsDaily] = useState(false);
+  const [ascension, setAscension] = useState(1);
+  const [startDepth, setStartDepth] = useState(0);
+  const [reconstructedFromElevator, setReconstructedFromElevator] = useState(false);
+  const [trialId, setTrialId] = useState<TrialId>('GRAVEL_AVALANCHE');
+  const [runCounter, setRunCounter] = useState(0);
+  const [soundEnabled, setSoundEnabled] = useState(true);
+  const [archive, setArchive] = useState<ArchiveSave>(() => loadArchive());
+  const [hapticsEnabled, setHapticsEnabled] = useState<boolean>(() => loadHapticsEnabled());
+  const [tutorialEnabled, setTutorialEnabled] = useState<boolean>(() => !loadArchive().tutorialCompleted);
+  const [showControlsSheet, setShowControlsSheet] = useState(false);
+
+  const canvasBackHandlerRef = useRef<(() => boolean) | null>(null);
+
+  useEffect(() => {
+    soundEngine.setMusicVolume(visualSettings.musicVolume ?? 0.85);
+    soundEngine.setSfxVolume(visualSettings.sfxVolume ?? 1.0);
+  }, [visualSettings.musicVolume, visualSettings.sfxVolume]);
+
+  useEffect(() => {
+    if (screen !== 'TITLE' && screen !== 'HUB' && screen !== 'INTRO') return;
+    const timer = window.setInterval(() => {
+      soundEngine.tickMenuMusic();
+    }, 35);
+    return () => window.clearInterval(timer);
+  }, [screen]);
+
+  useEffect(() => {
+    window.__estratoAndroidBack = () => {
+      const win = window as unknown as { __estratoCloseGuide?: () => boolean };
+      if (win.__estratoCloseGuide?.()) {
+        return 'HANDLED';
+      }
+      if (showControlsSheet) {
+        setShowControlsSheet(false);
+        return 'HANDLED';
+      }
+      if (screen === 'INTRO') {
+        setScreen('TITLE');
+        return 'HANDLED';
+      }
+      if (screen === 'PLAYING' && canvasBackHandlerRef.current) {
+        if (canvasBackHandlerRef.current()) return 'HANDLED';
+      }
+      if (screen === 'HUB') {
+        setScreen('TITLE');
+        return 'HANDLED';
+      }
+      if (screen === 'PLAYING') {
+        setScreen('TITLE');
+        return 'HANDLED';
+      }
+      return 'EXIT';
+    };
+    return () => {
+      window.__estratoAndroidBack = undefined;
+    };
+  }, [screen, showControlsSheet]);
+
+  const dailyInfo = getDailySeedCode();
+
+  const updateVisualSettings = (next: VisualSettings) => {
+    setVisualSettings(next);
+    saveVisualSettings(next);
+  };
+
+  const toggleHaptics = (enabled: boolean) => {
+    setHapticsEnabled(enabled);
+    saveHapticsEnabled(enabled);
+  };
+
+  const toggleSound = () => {
+    soundEngine.init();
+    const next = !soundEnabled;
+    setSoundEnabled(next);
+    soundEngine.setEnabled(next);
+  };
+
+  const handleToggleDaily = () => {
+    if (!isDaily) {
+      setIsDaily(true);
+      setSeed(dailyInfo.seed);
+      setMode('ENDLESS');
+    } else {
+      setIsDaily(false);
+      setSeed(generateRandomSeedCode());
+    }
+  };
+
+  const launchCampaignAtDepth = (requestedDepth: number, latestArchive: ArchiveSave = archive) => {
+    soundEngine.init();
+    if (requestedDepth > 0 && (latestArchive.unlockedElevators || []).includes(requestedDepth)) {
+      const paid = payBodyReconstruction(latestArchive, requestedDepth);
+      if (paid) {
+        setArchive(paid);
+        setStartDepth(requestedDepth);
+        setReconstructedFromElevator(true);
+        setRunCounter((c) => c + 1);
+        setScreen('PLAYING');
+        return;
+      }
+    }
+    setStartDepth(0);
+    setReconstructedFromElevator(false);
+    setRunCounter((c) => c + 1);
+    setScreen('PLAYING');
+  };
+
+  const handleStartGame = () => {
+    soundEngine.init();
+    if (mode === 'CAMPAIGN') {
+      launchCampaignAtDepth(startDepth, archive);
+      return;
+    }
+    setReconstructedFromElevator(false);
+    setRunCounter((c) => c + 1);
+    setScreen('PLAYING');
+  };
+
+  const handleFinishRun = (summary: RunSummary, discoveredCodex: string[]): string[] => {
+    const { updated, newUnlocks } = applyRunResultToArchive(
+      archive,
+      summary,
+      discoveredCodex,
+      isDaily,
+      dailyInfo.dateStr
+    );
+    setArchive(updated);
+    return newUnlocks;
+  };
+
+  const handleTutorialComplete = () => {
+    setTutorialEnabled(false);
+    setArchive((prev) => {
+      if (prev.tutorialCompleted) return prev;
+      const updated = { ...prev, tutorialCompleted: true };
+      saveArchive(updated);
+      return updated;
+    });
+  };
+
+  return (
+    <>
+      {screen === 'SPLASH' && (
+        <MobileSplash
+          archive={archive}
+          hapticsEnabled={hapticsEnabled}
+          onEnter={() => setScreen('TITLE')}
+        />
+      )}
+
+      {screen === 'INTRO' && (
+        <CinematicIntro
+          archive={archive}
+          soundEnabled={soundEnabled}
+          hapticsEnabled={hapticsEnabled}
+          onFinish={() => setScreen('TITLE')}
+          onSkipForever={() => {
+            updateVisualSettings({ ...visualSettings, skipIntro: true });
+            setScreen('TITLE');
+          }}
+        />
+      )}
+
+      {screen === 'TITLE' && (
+        <MobileTitle
+          mode={mode}
+          onSelectMode={(m) => {
+            setMode(m);
+            if (m !== 'ENDLESS') setIsDaily(false);
+          }}
+          trialId={trialId}
+          onSelectTrial={setTrialId}
+          seed={seed}
+          onChangeSeed={setSeed}
+          onRandomSeed={() => setSeed(generateRandomSeedCode())}
+          isDaily={isDaily}
+          onToggleDaily={handleToggleDaily}
+          ascension={ascension}
+          onChangeAscension={setAscension}
+          startDepth={startDepth}
+          onChangeStartDepth={setStartDepth}
+          archive={archive}
+          tutorialEnabled={tutorialEnabled}
+          onToggleTutorial={() => setTutorialEnabled((v) => !v)}
+          onToggleSkipDialogues={() => {
+            const next = { ...archive, skipSeenDialogues: !archive.skipSeenDialogues };
+            saveArchive(next);
+            setArchive(next);
+          }}
+          soundEnabled={soundEnabled}
+          onToggleSound={toggleSound}
+          visualSettings={visualSettings}
+          hapticsEnabled={hapticsEnabled}
+          onOpenControls={() => setShowControlsSheet(true)}
+          onSelectChassis={(id: ChassisId) => {
+            setArchive(selectOperatorChassis(archive, id));
+          }}
+          onStartGame={handleStartGame}
+          onOpenHub={(tab) => {
+            setHubInitialTab(tab);
+            setScreen('HUB');
+          }}
+        />
+      )}
+
+      {screen === 'HUB' && (
+        <MobileHub
+          archive={archive}
+          initialTab={hubInitialTab}
+          hapticsEnabled={hapticsEnabled}
+          onUpdateArchive={setArchive}
+          onBack={() => setScreen('TITLE')}
+          onLaunchRun={handleStartGame}
+          onLaunchChapter={(depth) => {
+            if (depth > 0 && !canAffordBodyReconstruction(archive, depth)) return;
+            setMode('CAMPAIGN');
+            launchCampaignAtDepth(depth, archive);
+          }}
+        />
+      )}
+
+      {screen === 'PLAYING' && (
+        <MobileGameCanvas
+          key={runCounter}
+          mode={mode}
+          seed={mode === 'SPRINT_500' ? 'SPR-500' : seed}
+          chassis={archive.selectedChassis}
+          ascension={ascension}
+          startDepth={mode === 'CAMPAIGN' ? startDepth : 0}
+          reconstructedFromElevator={mode === 'CAMPAIGN' && startDepth > 0 && reconstructedFromElevator}
+          trialId={mode === 'TRIAL' ? trialId : undefined}
+          skipSeenDialogues={archive.skipSeenDialogues}
+          enableTutorial={tutorialEnabled}
+          onTutorialComplete={handleTutorialComplete}
+          archive={archive}
+          visualSettings={visualSettings}
+          hapticsEnabled={hapticsEnabled}
+          soundEnabled={soundEnabled}
+          onToggleSound={toggleSound}
+          onOpenControlsSheet={() => setShowControlsSheet(true)}
+          onUpdateVisualSettings={updateVisualSettings}
+          onFinishRun={handleFinishRun}
+          onElevatorBuilt={(depth, archiveIsoSpent, archiveMatSpent, isCorporateFunded) => {
+            setArchive((prev) => {
+              const next = recordBuiltElevator(prev, depth, archiveIsoSpent, archiveMatSpent, isCorporateFunded);
+              saveArchive(next);
+              return next;
+            });
+          }}
+          onCinematicSeen={(id) => {
+            setArchive((prev) => {
+              const next = markCinematicSeen(prev, id);
+              saveArchive(next);
+              return next;
+            });
+          }}
+          onContinueFromElevator={(depth) => launchCampaignAtDepth(depth, archive)}
+          onExitToTitle={() => setScreen('TITLE')}
+          onGoToHub={() => {
+            setHubInitialTab('SHOP');
+            setScreen('HUB');
+          }}
+          onRestartRun={() => {
+            if (mode === 'CAMPAIGN') {
+              launchCampaignAtDepth(startDepth, archive);
+            } else {
+              setReconstructedFromElevator(false);
+              setRunCounter((c) => c + 1);
+            }
+          }}
+          onRegisterBackHandler={(fn) => {
+            canvasBackHandlerRef.current = fn;
+          }}
+        />
+      )}
+
+      {showControlsSheet && (
+        <MobileControlsSheet
+          visualSettings={visualSettings}
+          onUpdateVisualSettings={updateVisualSettings}
+          hapticsEnabled={hapticsEnabled}
+          onToggleHaptics={toggleHaptics}
+          onClose={() => setShowControlsSheet(false)}
+        />
+      )}
+    </>
+  );
+};
+

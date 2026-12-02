@@ -2,7 +2,7 @@
 // Unified 24x24 block grid, 36x36 articulated Exo-Rig sprites, 64x64 Guardians, 5x7 bitmap font,
 // Bayer 4x4 ordered dithering, and hue-shifted color ramps. All rendered with imageSmoothingEnabled = false.
 
-import { AimDir, ArtifactId, ChassisId, COLOR_SYMBOLS, MaterialId, RigPose, RigUpgrades, StorySpeaker } from '../types/game';
+import { AimDir, ArtifactId, ChassisId, COLOR_SYMBOLS, EnemySpeciesId, MaterialId, RigPose, RigUpgrades, StorySpeaker } from '../types/game';
 import { ARTIFACTS } from '../data/collectibles';
 
 export const TILE_PX = 24;
@@ -1822,6 +1822,94 @@ export function getMonolithBlockSprite(accentHex: string, animFrame = 0): HTMLCa
   return setCached(key, canvas);
 }
 
+export function getBedrockBlockSprite(
+  crackStage = 0,
+  variant = 0,
+  animFrame = 0
+): HTMLCanvasElement {
+  const cStage = Math.max(0, Math.min(4, crackStage));
+  const v = variant & 3;
+  const f = animFrame & 3;
+  const key = `BEDROCK24_${cStage}_${v}_${f}`;
+  const cached = getCached(key);
+  if (cached) return cached;
+
+  const [canvas, ctx] = createPixelCanvas(TILE_PX, TILE_PX);
+
+  // Dark basaltic frame + laminated metamorphic layers
+  ctx.fillStyle = '#07080C';
+  ctx.fillRect(0, 0, TILE_PX, TILE_PX);
+  ctx.fillStyle = '#181A22';
+  ctx.fillRect(1, 1, TILE_PX - 2, TILE_PX - 2);
+
+  // Stratified horizontal gneiss compression bands
+  for (let y = 2; y < TILE_PX - 2; y++) {
+    const wave = (y + v * 3) % 5;
+    if (wave === 0) ctx.fillStyle = '#272B38';
+    else if (wave === 2) ctx.fillStyle = '#12131A';
+    else ctx.fillStyle = '#1D202B';
+    ctx.fillRect(2, y, TILE_PX - 4, 1);
+  }
+
+  // Diagonal tectonic grain & micro-quartz flecks
+  ctx.fillStyle = '#334155';
+  for (let i = 0; i < 6; i++) {
+    const gx = 3 + ((i * 5 + v * 7) % 16);
+    const gy = 3 + ((i * 3 + v * 5) % 16);
+    ctx.fillRect(gx, gy, 2, 1);
+  }
+
+  // Beveled steel/basalt rim & corner compression studs
+  ctx.fillStyle = '#3F4756';
+  ctx.fillRect(1, 1, TILE_PX - 2, 1);
+  ctx.fillRect(1, 1, 1, TILE_PX - 2);
+  ctx.fillStyle = '#0A0B10';
+  ctx.fillRect(1, TILE_PX - 2, TILE_PX - 2, 1);
+  ctx.fillRect(TILE_PX - 2, 1, 1, TILE_PX - 2);
+  const studs: [number, number][] = [
+    [3, 3],
+    [TILE_PX - 5, 3],
+    [3, TILE_PX - 5],
+    [TILE_PX - 5, TILE_PX - 5],
+  ];
+  for (const [sx, sy] of studs) {
+    ctx.fillStyle = '#64748B';
+    ctx.fillRect(sx, sy, 2, 2);
+    ctx.fillStyle = '#0F172A';
+    ctx.fillRect(sx + 1, sy + 1, 1, 1);
+  }
+
+  // Progressive tectonic fracture fissures + glowing magma stress at deep damage
+  if (cStage >= 1) {
+    ctx.fillStyle = '#050507';
+    ctx.fillRect(11, 2, 2, 5);
+    ctx.fillRect(12, 7, 2, 3);
+    if (cStage >= 2) {
+      ctx.fillRect(9, 9, 4, 2);
+      ctx.fillRect(8, 11, 2, 5);
+      ctx.fillRect(14, 10, 4, 2);
+    }
+    if (cStage >= 3) {
+      ctx.fillRect(5, 13, 4, 2);
+      ctx.fillRect(16, 12, 2, 7);
+      ctx.fillRect(10, 15, 3, 6);
+      ctx.fillStyle = f % 2 === 0 ? '#F97316' : '#FB923C';
+      ctx.fillRect(12, 9, 2, 2);
+      ctx.fillRect(9, 13, 1, 2);
+    }
+    if (cStage >= 4) {
+      ctx.fillRect(3, 8, 5, 2);
+      ctx.fillRect(15, 5, 5, 2);
+      ctx.fillStyle = f % 2 === 0 ? '#FEF08A' : '#EF4444';
+      ctx.fillRect(11, 11, 2, 3);
+      ctx.fillRect(15, 12, 2, 2);
+      ctx.fillRect(6, 13, 2, 1);
+    }
+  }
+
+  return setCached(key, canvas);
+}
+
 export function getPhaseKeyBlockSprite(animFrame = 0): HTMLCanvasElement {
   const f = animFrame & 3;
   const key = `PKEY24_${f}`;
@@ -2513,188 +2601,242 @@ export function getMaterialIconSprite(matId: MaterialId): HTMLCanvasElement {
 
 export function getCharacterPortraitSprite(speaker: StorySpeaker, animFrame = 0): HTMLCanvasElement {
   const f = animFrame & 3;
-  const key = `PORT24_${speaker}_${f}`;
+  const key = `PORT36_${speaker}_${f}`;
   const cached = getCached(key);
   if (cached) return cached;
 
-  const S = 24;
+  const S = 36;
   const [canvas, ctx] = createPixelCanvas(S, S);
 
   const bg =
     speaker === 'VANCE'
-      ? '#0F172A'
+      ? '#09111E'
       : speaker === 'SOLER'
-      ? '#271A0C'
-      : speaker === 'KAI'
-      ? '#142615'
-      : '#1E102E';
+        ? '#1F1308'
+        : speaker === 'KAI'
+          ? '#0C1D11'
+          : speaker === 'DR_LINDQVIST'
+            ? '#130C24'
+            : speaker === 'REYES'
+              ? '#1E070E'
+              : speaker === 'ECHO_01'
+                ? '#04121F'
+                : speaker === 'CORO_ABISAL'
+                  ? '#041814'
+                  : '#140822';
   const accent =
     speaker === 'VANCE'
       ? '#38BDF8'
       : speaker === 'SOLER'
-      ? '#FACC15'
-      : speaker === 'KAI'
-      ? '#A3E635'
-      : '#C084FC';
+        ? '#FACC15'
+        : speaker === 'KAI'
+          ? '#A3E635'
+          : speaker === 'DR_LINDQVIST'
+            ? '#A78BFA'
+            : speaker === 'REYES'
+              ? '#FB7185'
+              : speaker === 'ECHO_01'
+                ? '#7DD3FC'
+                : speaker === 'CORO_ABISAL'
+                  ? '#34D399'
+                  : '#F472B6';
 
   ctx.fillStyle = bg;
   ctx.fillRect(0, 0, S, S);
-  // Subtle scanlines on radio portrait background
-  ctx.fillStyle = 'rgba(255,255,255,0.06)';
-  for (let y = (f % 2); y < S; y += 2) ctx.fillRect(0, y, S, 1);
-
-  // Shoulders / jacket
-  ctx.fillStyle = '#09090B';
-  ctx.fillRect(4, 16, 16, 8);
-  ctx.fillStyle = speaker === 'ARQUITECTO' ? '#4C1D95' : '#334155';
-  ctx.fillRect(5, 17, 14, 7);
-  ctx.fillStyle = accent;
-  ctx.fillRect(5, 17, 14, 2);
+  // Subtle industrial vignette & animated phosphor noise scanline
+  ctx.fillStyle = 'rgba(255,255,255,0.05)';
+  for (let y = f % 2; y < S; y += 2) ctx.fillRect(0, y, S, 1);
+  ctx.fillStyle = 'rgba(0,0,0,0.45)';
+  ctx.fillRect(0, 0, S, 2);
+  ctx.fillRect(0, S - 2, S, 2);
 
   if (speaker === 'DR_LINDQVIST') {
-    ctx.fillStyle = '#18102A';
-    ctx.fillRect(0, 0, 24, 24);
+    // Dra. Astrid Lindqvist — tattered thermal parka, frost rim, illuminated cyan research goggles
     ctx.fillStyle = '#312E81';
-    ctx.fillRect(1, 1, 22, 2);
-    // Lab parka & Arctic visor goggles (Dra. Astrid Lindqvist)
+    ctx.fillRect(6, 25, 24, 11);
     ctx.fillStyle = '#4C1D95';
-    ctx.fillRect(5, 17, 14, 7);
-    ctx.fillStyle = '#DDD6FE';
-    ctx.fillRect(7, 18, 10, 5);
+    ctx.fillRect(8, 25, 20, 10);
+    ctx.fillStyle = '#E0E7FF';
+    ctx.fillRect(12, 26, 12, 9);
+    // Scarred chin & hair swept under fur collar
     ctx.fillStyle = '#1E1B4B';
-    ctx.fillRect(7, 6, 10, 11);
-    ctx.fillStyle = '#F59E0B';
-    ctx.fillRect(6, 5, 12, 3);
-    ctx.fillStyle = '#FDE68A';
-    ctx.fillRect(8, 12, 8, 5);
-    // Cyan research lens visor
-    ctx.fillStyle = '#38BDF8';
-    ctx.fillRect(8, 9, 8, 3);
-    ctx.fillStyle = '#E0F2FE';
-    ctx.fillRect(9 + (f % 2), 9, 3, 2);
-    ctx.fillStyle = '#A78BFA';
-    ctx.fillRect(15, 12, 2, 3);
-  } else if (speaker === 'REYES') {
-    ctx.fillStyle = '#240812';
-    ctx.fillRect(0, 0, 24, 24);
-    ctx.fillStyle = '#881337';
-    ctx.fillRect(1, 1, 22, 2);
-    // HELIOS crimson tactical peaked cap & cold crimson tactical eye-piece
-    ctx.fillStyle = '#4C0519';
-    ctx.fillRect(4, 17, 16, 7);
-    ctx.fillStyle = '#FB7185';
-    ctx.fillRect(6, 17, 2, 6);
-    ctx.fillRect(16, 17, 2, 6);
-    ctx.fillStyle = '#1F2937';
-    ctx.fillRect(7, 5, 10, 3);
-    ctx.fillStyle = '#E11D48';
-    ctx.fillRect(6, 7, 12, 2);
-    ctx.fillStyle = '#D6B49B';
-    ctx.fillRect(8, 9, 8, 8);
+    ctx.fillRect(10, 8, 16, 17);
+    ctx.fillStyle = '#D97706';
+    ctx.fillRect(9, 6, 18, 5);
+    ctx.fillStyle = '#E5B88B';
+    ctx.fillRect(12, 16, 12, 9);
+    // Goggle rim + cyan dual lenses with reflection sweep
     ctx.fillStyle = '#0F172A';
-    ctx.fillRect(9, 11, 6, 2);
-    ctx.fillStyle = f === 0 ? '#FB7185' : '#FFFFFF';
-    ctx.fillRect(13, 11, 2, 2);
-    ctx.fillStyle = '#9F1239';
-    ctx.fillRect(10, 15, 4, 1);
-  } else if (speaker === 'ECHO_01') {
-    ctx.fillStyle = '#051524';
-    ctx.fillRect(0, 0, 24, 24);
-    // Cracked vintage 1974/Subject-01 dome helmet with static scanlines
-    ctx.fillStyle = '#0C4A6E';
-    ctx.fillRect(5, 17, 14, 7);
-    ctx.fillStyle = '#1E293B';
-    ctx.fillRect(6, 5, 12, 12);
+    ctx.fillRect(10, 12, 16, 6);
+    ctx.fillStyle = '#38BDF8';
+    ctx.fillRect(12, 13, 5, 4);
+    ctx.fillRect(19, 13, 5, 4);
+    ctx.fillStyle = '#E0F2FE';
+    ctx.fillRect(12 + (f & 1), 13, 2, 2);
+    ctx.fillRect(19 + (f & 1), 13, 2, 2);
+    // Breath condensation & speech flicker
     ctx.fillStyle = '#334155';
-    ctx.fillRect(7, 4, 10, 2);
-    ctx.fillStyle = '#075985';
-    ctx.fillRect(8, 7, 8, 8);
-    ctx.fillStyle = '#7DD3FC';
-    ctx.fillRect(9, 9 + (f % 2), 6, 1);
-    ctx.fillRect(10, 12, 4, 1);
-    // Diagonal visor crack
-    ctx.fillStyle = '#FDE047';
-    ctx.fillRect(13, 7, 1, 2);
-    ctx.fillRect(12, 9, 1, 2);
-    if (f === 1) {
-      ctx.fillStyle = '#38BDF8';
-      ctx.fillRect(2, 11, 20, 1);
-    }
-  } else if (speaker === 'CORO_ABISAL') {
-    ctx.fillStyle = '#041C16';
-    ctx.fillRect(0, 0, 24, 24);
-    // Triad of spectral crystalline masks resonating in abyssal green
-    const drawMask = (mx: number, my: number, col: string) => {
-      ctx.fillStyle = '#064E3B';
-      ctx.fillRect(mx - 1, my - 1, 7, 8);
-      ctx.fillStyle = col;
-      ctx.fillRect(mx, my, 5, 6);
-      ctx.fillStyle = '#022C22';
-      ctx.fillRect(mx + 1, my + 2, 1, 1);
-      ctx.fillRect(mx + 3, my + 2, 1, 1);
-    };
-    drawMask(3, 9 + (f % 2), '#10B981');
-    drawMask(16, 9 + ((f + 1) % 2), '#10B981');
-    drawMask(10, 5, f === 1 ? '#6EE7B7' : '#34D399');
-    ctx.fillStyle = '#A7F3D0';
-    ctx.fillRect(12, 11, 1, 4);
-  } else if (speaker === 'ARQUITECTO') {
-    // Enigmatic floating obsidian diamond monolith + glowing pulse eye
-    ctx.fillStyle = '#09090B';
-    ctx.fillRect(7, 3, 10, 12);
-    ctx.fillStyle = '#3B0764';
-    ctx.fillRect(8, 4, 8, 10);
-    ctx.fillStyle = accent;
-    ctx.fillRect(9, 7, 6, 4);
-    ctx.fillStyle = f % 2 === 0 ? '#FFFFFF' : '#F472B6';
-    ctx.fillRect(11, 8, 2, 2);
+    ctx.fillRect(15, 22, 6, f % 2 === 0 ? 1 : 2);
     return setCached(key, canvas);
   }
 
-  // Head + Hair/Helmet
-  ctx.fillStyle = '#09090B';
-  ctx.fillRect(7, 4, 10, 12);
-  ctx.fillStyle = '#FDBA74'; // skin tone
-  ctx.fillRect(8, 6, 8, 9);
-
-  if (speaker === 'VANCE') {
-    // Hair & tactical headset visor
-    ctx.fillStyle = '#475569';
-    ctx.fillRect(7, 4, 10, 4);
-    ctx.fillRect(7, 6, 2, 5);
-    ctx.fillStyle = '#38BDF8';
-    ctx.fillRect(9, 9, 3, 2);
-    ctx.fillRect(13, 9, 3, 2);
-    // Headset mic
-    ctx.fillStyle = '#94A3B8';
-    ctx.fillRect(6, 9, 2, 4);
-    ctx.fillRect(7, 13, 3, 1);
-  } else if (speaker === 'SOLER') {
-    // Engineer goggles & beard
-    ctx.fillStyle = '#92400E';
-    ctx.fillRect(8, 4, 8, 3);
-    ctx.fillRect(8, 13, 8, 3);
-    ctx.fillStyle = '#FACC15';
-    ctx.fillRect(8, 6, 8, 2);
-    ctx.fillStyle = '#38BDF8';
-    ctx.fillRect(9, 7, 2, 2);
-    ctx.fillRect(13, 7, 2, 2);
+  if (speaker === 'REYES') {
+    // Cmdte. Reyes — HELIOS Black-Ops high collar, peaked visor cap, sinister crimson ocular implant
+    ctx.fillStyle = '#450A0A';
+    ctx.fillRect(5, 24, 26, 12);
+    ctx.fillStyle = '#18181B';
+    ctx.fillRect(8, 25, 20, 11);
+    ctx.fillStyle = '#E11D48';
+    ctx.fillRect(8, 25, 3, 10);
+    ctx.fillRect(25, 25, 3, 10);
+    // High peaked cap + crimson trim
+    ctx.fillStyle = '#09090B';
+    ctx.fillRect(9, 5, 18, 7);
+    ctx.fillStyle = '#E11D48';
+    ctx.fillRect(8, 11, 20, 2);
+    // Stern shaded face + metallic rebreather + cyber optic
+    ctx.fillStyle = '#C29B82';
+    ctx.fillRect(11, 13, 14, 12);
+    ctx.fillStyle = '#785A4A';
+    ctx.fillRect(11, 13, 14, 3);
+    ctx.fillStyle = '#0F172A';
+    ctx.fillRect(12, 16, 5, 2);
+    ctx.fillRect(18, 15, 7, 4);
+    ctx.fillStyle = f === 0 ? '#FFFFFF' : '#FB7185';
+    ctx.fillRect(20, 16, 3, 2);
     ctx.fillStyle = '#1E293B';
-    ctx.fillRect(9, 10, 2, 2);
-    ctx.fillRect(13, 10, 2, 2);
-  } else {
-    // KAI: Vanguard flight visor helmet
-    ctx.fillStyle = '#15803D';
-    ctx.fillRect(7, 4, 10, 5);
-    ctx.fillStyle = '#A3E635';
-    ctx.fillRect(8, 8, 8, 3);
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(9, 8, 3, 1);
+    ctx.fillRect(13, 22, 10, 4);
+    ctx.fillStyle = '#FB7185';
+    ctx.fillRect(16, 23, 4, 1);
+    return setCached(key, canvas);
   }
 
-  // Animated talking mouth!
+  if (speaker === 'ECHO_01') {
+    // Alexei Voronin — cracked 1974 deep-core diving sphere, amber fissure & rolling VHS static bar
+    ctx.fillStyle = '#0C4A6E';
+    ctx.fillRect(6, 25, 24, 11);
+    ctx.fillStyle = '#1E293B';
+    ctx.fillRect(8, 6, 20, 20);
+    ctx.fillStyle = '#475569';
+    ctx.fillRect(10, 4, 16, 3);
+    // Recessed rusted faceplate glass
+    ctx.fillStyle = '#020617';
+    ctx.fillRect(11, 9, 14, 13);
+    ctx.fillStyle = '#075985';
+    ctx.fillRect(12, 10, 12, 11);
+    // Faint spectral face silhouette & Morse scanline inside shattered helmet
+    ctx.fillStyle = '#7DD3FC';
+    ctx.fillRect(13, 13 + (f % 3), 10, 1);
+    ctx.fillRect(15, 18, 6, 1);
+    // Jagged golden/crimson stress crack across dome
+    ctx.fillStyle = '#FACC15';
+    ctx.fillRect(20, 9, 1, 3);
+    ctx.fillRect(19, 12, 1, 3);
+    ctx.fillRect(18, 15, 2, 3);
+    if (f === 1 || f === 3) {
+      ctx.fillStyle = 'rgba(56, 189, 248, 0.55)';
+      ctx.fillRect(2, 16 + (f * 2), S - 4, 1);
+    }
+    return setCached(key, canvas);
+  }
+
+  if (speaker === 'CORO_ABISAL') {
+    // Three spectral fused masks suspended in dark bioluminescent cavern mist
+    const drawMask = (mx: number, my: number, col: string, core: string) => {
+      ctx.fillStyle = '#022C22';
+      ctx.fillRect(mx - 1, my - 1, 9, 12);
+      ctx.fillStyle = col;
+      ctx.fillRect(mx, my, 7, 10);
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(mx + 1, my + 3, 2, 2);
+      ctx.fillRect(mx + 4, my + 3, 2, 2);
+      ctx.fillStyle = core;
+      ctx.fillRect(mx + 2, my + 7, 3, f % 2 === 0 ? 1 : 2);
+    };
+    drawMask(4, 14 + (f & 1), '#059669', '#6EE7B7');
+    drawMask(25, 14 + ((f + 1) & 1), '#059669', '#6EE7B7');
+    drawMask(14, 6, f === 1 ? '#6EE7B7' : '#10B981', '#FFFFFF');
+    ctx.fillStyle = '#34D399';
+    ctx.fillRect(17, 18, 2, 12);
+    return setCached(key, canvas);
+  }
+
+  if (speaker === 'ARQUITECTO') {
+    // Obsidian floating polyhedron + blazing singularity iris
+    ctx.fillStyle = '#09090B';
+    ctx.fillRect(10, 4, 16, 26);
+    ctx.fillStyle = '#2E1065';
+    ctx.fillRect(12, 6, 12, 22);
+    ctx.fillStyle = accent;
+    ctx.fillRect(13, 12, 10, 8);
+    ctx.fillStyle = f % 2 === 0 ? '#FFFFFF' : '#F472B6';
+    ctx.fillRect(16, 14, 4, 4);
+    ctx.fillStyle = '#FACC15';
+    ctx.fillRect(17, 2 + (f & 1), 2, 2);
+    ctx.fillRect(17, 31 - (f & 1), 2, 2);
+    return setCached(key, canvas);
+  }
+
+  // Shoulders & heavy insulated neck ring (VANCE, SOLER, KAI)
   ctx.fillStyle = '#09090B';
-  ctx.fillRect(10, 13, 4, f % 2 === 0 ? 1 : 2);
+  ctx.fillRect(6, 24, 24, 12);
+  ctx.fillStyle = '#1E293B';
+  ctx.fillRect(8, 25, 20, 11);
+  ctx.fillStyle = accent;
+  ctx.fillRect(8, 25, 20, 2);
+
+  // Sculpted head & brow shadow
+  ctx.fillStyle = '#09090B';
+  ctx.fillRect(10, 6, 16, 19);
+  ctx.fillStyle = '#E2A878';
+  ctx.fillRect(12, 9, 12, 14);
+  ctx.fillStyle = '#B87D52';
+  ctx.fillRect(12, 19, 12, 4);
+
+  if (speaker === 'VANCE') {
+    // Vance: scarred veteran face, dark tactical headset & cyan ballistic ocular visor
+    ctx.fillStyle = '#334155';
+    ctx.fillRect(10, 6, 16, 5);
+    ctx.fillRect(10, 10, 3, 7);
+    ctx.fillStyle = '#0F172A';
+    ctx.fillRect(13, 13, 11, 3);
+    ctx.fillStyle = '#38BDF8';
+    ctx.fillRect(14, 13, 4, 2);
+    ctx.fillRect(19, 13, 4, 2);
+    ctx.fillStyle = '#E0F2FE';
+    ctx.fillRect(15, 13, 1, 1);
+    // Boom mic
+    ctx.fillStyle = '#94A3B8';
+    ctx.fillRect(9, 13, 2, 7);
+    ctx.fillRect(10, 20, 5, 2);
+  } else if (speaker === 'SOLER') {
+    // Soler: oil-stained mechanic, welding brass goggles pushed onto brow, thick grizzled beard
+    ctx.fillStyle = '#78350F';
+    ctx.fillRect(11, 6, 14, 4);
+    ctx.fillRect(11, 19, 14, 5);
+    ctx.fillStyle = '#FACC15';
+    ctx.fillRect(11, 9, 14, 3);
+    ctx.fillStyle = '#38BDF8';
+    ctx.fillRect(13, 9, 4, 3);
+    ctx.fillRect(19, 9, 4, 3);
+    ctx.fillStyle = '#1E293B';
+    ctx.fillRect(14, 14, 2, 3);
+    ctx.fillRect(20, 14, 2, 3);
+  } else {
+    // KAI: Vanguard flight visor helmet with dual glowing lime optical slits
+    ctx.fillStyle = '#14532D';
+    ctx.fillRect(10, 6, 16, 7);
+    ctx.fillStyle = '#1E293B';
+    ctx.fillRect(11, 11, 14, 6);
+    ctx.fillStyle = '#A3E635';
+    ctx.fillRect(13, 12, 10, 4);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(14 + (f & 1), 12, 3, 2);
+  }
+
+  // Animated radio speech mouth slit
+  ctx.fillStyle = '#09090B';
+  ctx.fillRect(15, 20, 6, f % 2 === 0 ? 1 : 2);
 
   return setCached(key, canvas);
 }
@@ -2812,10 +2954,11 @@ export interface PixelRigSpec {
 }
 
 export function getExoRigPixelSprite(spec: PixelRigSpec): HTMLCanvasElement {
-  const f = spec.animFrame & 3;
+  const f = spec.animFrame & 7;
+  const f4 = f & 3;
   const lvlBand = spec.rigLevel >= 15 ? 4 : spec.rigLevel >= 10 ? 3 : spec.rigLevel >= 6 ? 2 : spec.rigLevel >= 3 ? 1 : 0;
   const u = spec.upgrades;
-  const key = `RIG36_${spec.chassis}_${u.drillTier}_${u.thrusterTier}_${u.tankTier}_${u.armorTier}_${u.capacitorTier || 0}_${u.magnetTier || 0}_${lvlBand}_${spec.pose}_${f}_${spec.aimDir}_${spec.facing}_${spec.hasPyro ? 1 : 0}_${spec.hasBallistic ? 1 : 0}_${spec.isLowO2 ? 1 : 0}_${spec.overdriveActive ? 1 : 0}_${spec.hitFlash ? 1 : 0}_${spec.tintColor || ''}`;
+  const key = `RIG36_8_${spec.chassis}_${u.drillTier}_${u.thrusterTier}_${u.tankTier}_${u.armorTier}_${u.capacitorTier || 0}_${u.magnetTier || 0}_${u.tetherTier || 0}_${lvlBand}_${spec.pose}_${f}_${spec.aimDir}_${spec.facing}_${spec.hasPyro ? 1 : 0}_${spec.hasBallistic ? 1 : 0}_${spec.isLowO2 ? 1 : 0}_${spec.overdriveActive ? 1 : 0}_${spec.hitFlash ? 1 : 0}_${spec.tintColor || ''}`;
   const cached = getCached(key);
   if (cached) return cached;
 
@@ -2871,19 +3014,29 @@ export function getExoRigPixelSprite(spec: PixelRigSpec): HTMLCanvasElement {
 
   const bobY =
     spec.pose === 'IDLE'
-      ? f >= 2
+      ? f === 4 || f === 5 || f === 6
         ? 1
         : 0
       : spec.pose === 'WALK'
-      ? f % 2 === 1
-        ? -1
-        : 0
-      : spec.pose === 'DRILL_STRIKE'
-      ? f % 2 === 0
-        ? 1
-        : -1
-      : 0;
-  const cx = 18 + (spec.pose === 'DASH' ? spec.facing * 2 : 0);
+        ? f % 2 === 1
+          ? -1
+          : 0
+        : spec.pose === 'DRILL_STRIKE'
+          ? f % 2 === 0
+            ? 1
+            : -1
+          : spec.pose === 'LAND_SQUASH'
+            ? 2
+            : spec.pose === 'HURT_FLINCH'
+              ? -1
+              : 0;
+  const cx =
+    18 +
+    (spec.pose === 'DASH'
+      ? spec.facing * 2
+      : spec.pose === 'HURT_FLINCH'
+        ? -spec.facing * 2
+        : 0);
   const cy = 16 + bobY;
 
   // 1. Thruster Wings & Exhaust Jets
@@ -2928,22 +3081,33 @@ export function getExoRigPixelSprite(spec: PixelRigSpec): HTMLCanvasElement {
     }
   }
 
-  // 3. Articulated Legs / Pose Kinematics
+  // 3. Articulated Legs / 8-Frame Pose Kinematics
   const bootCol = spec.chassis === 'MKIII_YUNQUE' ? '#475569' : '#334155';
   const bootHi = trimCol;
   if (spec.pose === 'WALK') {
-    const stride = f === 0 ? 2 : f === 2 ? -2 : 0;
-    const liftL = f === 0 ? -1 : 0;
-    const liftR = f === 2 ? -1 : 0;
+    const strideTable = [3, 2, 0, -2, -3, -2, 0, 2];
+    const stride = strideTable[f] * spec.facing;
+    const liftL = f <= 2 ? -1 : 0;
+    const liftR = f >= 4 && f <= 6 ? -1 : 0;
     rect(cx - 4 + stride, cy + 5 + liftL, 3, 4, bootCol);
     rect(cx - 4 + stride, cy + 5 + liftL, 3, 1, bootHi);
     rect(cx + 1 - stride, cy + 5 + liftR, 3, 4, bootCol);
     rect(cx + 1 - stride, cy + 5 + liftR, 3, 1, bootHi);
-  } else if (spec.pose === 'CLIMB') {
-    rect(cx - 4, cy + 4, 3, 3, bootCol);
-    rect(cx + 1, cy + 6, 3, 3, bootCol);
-    rect(cx - 7, cy - 7, 2, 5, hullMid);
-    rect(cx + 5, cy - 8, 2, 5, hullHi);
+  } else if (spec.pose === 'CLIMB' || spec.pose === 'WALL_CLING') {
+    const alt = (f & 2) === 0 ? 0 : 1;
+    rect(cx - 4, cy + 4 + alt, 3, 3, bootCol);
+    rect(cx + 1, cy + 6 - alt, 3, 3, bootCol);
+    rect(cx + spec.facing * 4, cy - 8 - alt, 2, 5, hullHi);
+    putGlow(cx + spec.facing * 6, cy - 8 - alt, '#FACC15');
+    rect(cx - spec.facing * 6, cy - 5 + alt, 2, 4, hullMid);
+  } else if (spec.pose === 'GRAPPLE_REEL') {
+    rect(cx - 4, cy + 4, 3, 4, bootCol);
+    rect(cx + 1, cy + 5, 3, 4, bootCol);
+    rect(cx - 1, cy - 11, 2, 5, '#38BDF8');
+    putGlow(cx, cy - 12, '#FFFFFF');
+  } else if (spec.pose === 'LAND_SQUASH') {
+    rect(cx - 6, cy + 5, 4, 3, bootCol);
+    rect(cx + 2, cy + 5, 4, 3, bootCol);
   } else if (spec.pose === 'FALL' || spec.pose === 'SLAM_DIVE') {
     rect(cx - 6, cy + 4, 3, 3, bootCol);
     rect(cx + 3, cy + 4, 3, 3, bootCol);
@@ -2997,9 +3161,9 @@ export function getExoRigPixelSprite(spec: PixelRigSpec): HTMLCanvasElement {
     rect(cx - 4, cy - 6, 8, 2, '#292524');
     rect(cx - 5, cy + 3, 10, 2, hullSh);
     rect(cx - 2, cy + 1, 4, 2, '#1C1917'); // ember respirator
-    putGlow(cx - 1 + (f & 1), cy + 1, '#FB923C');
+    putGlow(cx - 1 + (f4 & 1), cy + 1, '#FB923C');
     // Animated flame crest
-    const fh = f === 0 || f === 2 ? 3 : 4;
+    const fh = f4 === 0 || f4 === 2 ? 3 : 4;
     rect(cx - 2, cy - 6 - fh, 4, fh, '#F97316');
     rect(cx - 1, cy - 5 - fh, 2, fh - 1, '#FEF08A');
     putGlow(cx + (f % 2 === 0 ? -1 : 0), cy - 7 - fh, '#FEF08A');
@@ -3098,7 +3262,7 @@ export function getExoRigPixelSprite(spec: PixelRigSpec): HTMLCanvasElement {
     put(cx - 2 + vxOff, cy - 2 + vyOff, '#FFFFFF');
   }
 
-  // Parry Slash / Swap Cast gesture arm highlights
+  // Parry Slash / Swap Cast / Tether gesture arm highlights
   if (spec.pose === 'PARRY_SLASH') {
     for (let s = -4; s <= 4; s++) {
       putGlow(cx + s * spec.facing, cy - 6 - Math.abs(s), '#FFFFFF');
@@ -3107,6 +3271,13 @@ export function getExoRigPixelSprite(spec: PixelRigSpec): HTMLCanvasElement {
   } else if (spec.pose === 'SWAP_CAST') {
     putGlow(cx - 7, cy - 1, '#38BDF8');
     putGlow(cx + 6, cy - 1, '#38BDF8');
+  } else if (spec.pose === 'TETHER_CAST' || spec.pose === 'GRAPPLE_REEL') {
+    for (let g = 1; g <= 4; g++) {
+      putGlow(cx + spec.facing * (4 + g), cy - 1, g === 4 ? '#FFFFFF' : '#A3E635');
+    }
+  }
+  if ((u.tetherTier || 0) >= 1) {
+    rect(cx - spec.facing * 6, cy - 1, 2, 3, (u.tetherTier || 0) >= 3 ? '#FACC15' : '#A3E635');
   }
 
   // Capacitor & Magnet visual ornaments
@@ -3391,5 +3562,280 @@ export function getArtifactIconSprite(artifactId: ArtifactId): HTMLCanvasElement
       break;
   }
 
+  return setCached(key, canvas);
+}
+
+export function getElevatorGateSprite(built: boolean, animFrame = 0): HTMLCanvasElement {
+  const f = animFrame & 3;
+  const key = `ELEV24_${built ? 'BUILT' : 'LOCK'}_${f}`;
+  const cached = getCached(key);
+  if (cached) return cached;
+
+  const [canvas, ctx] = createPixelCanvas(TILE_PX, TILE_PX);
+  ctx.fillStyle = '#09090B';
+  ctx.fillRect(0, 0, TILE_PX, TILE_PX);
+
+  ctx.fillStyle = '#334155';
+  ctx.fillRect(1, 1, TILE_PX - 2, TILE_PX - 2);
+  ctx.fillStyle = '#475569';
+  ctx.fillRect(2, 2, TILE_PX - 4, 2);
+  ctx.fillRect(2, 2, 2, TILE_PX - 4);
+
+  ctx.fillStyle = built ? '#082F49' : '#18181B';
+  ctx.fillRect(4, 5, 16, 15);
+
+  if (built) {
+    ctx.fillStyle = f % 2 === 0 ? '#38BDF8' : '#7DD3FC';
+    ctx.fillRect(5, 6, 6, 13);
+    ctx.fillRect(13, 6, 6, 13);
+    ctx.fillStyle = '#E0F2FE';
+    ctx.fillRect(11, 6, 2, 13);
+    ctx.fillStyle = '#A3E635';
+    ctx.fillRect(10, 2, 4, 2);
+  } else {
+    for (let sx = 4; sx < 20; sx += 4) {
+      ctx.fillStyle = sx % 8 === 4 ? '#F59E0B' : '#1C1917';
+      ctx.fillRect(sx, 2, 3, 2);
+    }
+    ctx.fillStyle = '#52525B';
+    ctx.fillRect(6, 7, 12, 11);
+    ctx.fillStyle = f % 2 === 0 ? '#FBBF24' : '#B45309';
+    ctx.fillRect(10, 10, 4, 5);
+    ctx.fillStyle = '#09090B';
+    ctx.fillRect(11, 12, 2, 2);
+  }
+
+  ctx.fillStyle = '#1E293B';
+  ctx.fillRect(2, 20, 20, 3);
+  ctx.fillStyle = built ? '#38BDF8' : '#F59E0B';
+  ctx.fillRect(6, 21, 12, 1);
+
+  return setCached(key, canvas);
+}
+
+export function getEnemyPixelSprite(
+  species: EnemySpeciesId,
+  state: string,
+  animFrame: number,
+  facing: -1 | 1,
+  hitFlash: boolean,
+  disguiseColor = '#8B5CF6'
+): HTMLCanvasElement {
+  const f = animFrame & 7;
+  const f4 = f & 3;
+  const key = `ENEMY28_V2_${species}_${state}_${f}_${facing}_${hitFlash ? 1 : 0}_${disguiseColor}`;
+  const cached = getCached(key);
+  if (cached) return cached;
+
+  const S = 28;
+  const grid: (string | null)[][] = Array.from({ length: S }, () => Array(S).fill(null));
+  const glow: (string | null)[][] = Array.from({ length: S }, () => Array(S).fill(null));
+  const put = (x: number, y: number, col: string) => {
+    const ix = Math.round(x);
+    const iy = Math.round(y);
+    if (ix >= 1 && ix < S - 1 && iy >= 1 && iy < S - 1) grid[iy][ix] = col;
+  };
+  const rect = (x: number, y: number, w: number, h: number, col: string) => {
+    for (let dy = 0; dy < h; dy++) for (let dx = 0; dx < w; dx++) put(x + dx, y + dy, col);
+  };
+  const putGlow = (x: number, y: number, col: string) => {
+    const ix = Math.round(x);
+    const iy = Math.round(y);
+    if (ix >= 0 && ix < S && iy >= 0 && iy < S) glow[iy][ix] = col;
+  };
+
+  const cx = 14;
+  const cy = 15;
+  const step = [0, 1, 2, 1, 0, -1, -2, -1][f];
+  const legA = f < 4 ? 1 : 0;
+  const legB = 1 - legA;
+  const legC = f >= 2 && f <= 5 ? 1 : 0;
+  const pulse2 = (f >> 1) & 1;
+  const wave = Math.round(Math.sin((f / 8) * Math.PI * 2));
+
+  switch (species) {
+    case 'LITHOPHAGE': {
+      // 8-frame segmented chitinous crawler with undulating carapace & snapping mandibles
+      const bodyY = Math.abs(step) === 2 ? -1 : 0;
+      const snap = f % 4 === 0 || state === 'CHASE' ? 1 : 0;
+      rect(cx - 7, cy + 1 + bodyY, 14, 6, '#881337');
+      rect(cx - 6, cy - 1 + bodyY, 4, 3, '#BE123C');
+      rect(cx - 1, cy - 2 + bodyY, 4, 4, '#FB7185');
+      rect(cx + 3, cy - 1 + bodyY, 4, 3, '#E11D48');
+      // 3 pairs of articulated legs
+      rect(cx - 6, cy + 7, 2, 2 + legA, '#4C0519');
+      rect(cx - 1, cy + 7, 2, 2 + legC, '#4C0519');
+      rect(cx + 4, cy + 7, 2, 2 + legB, '#4C0519');
+      // Piezoelectric jaws snapping
+      rect(cx + facing * 6, cy + 1 + bodyY - snap, 3, 2, '#FDE047');
+      rect(cx + facing * 6, cy + 4 + bodyY + snap, 3, 2, '#FACC15');
+      putGlow(cx + facing * 4, cy + 1 + bodyY, pulse2 ? '#FFFFFF' : '#FDE047');
+      if (f === 2 || f === 6) putGlow(cx + facing * 8, cy + 2 + bodyY, '#FEF08A');
+      break;
+    }
+    case 'THERMAL_LEECH': {
+      // 8-frame pulsing thermal siphon sac + jaw expansion on telegraph/attack
+      const bob = state === 'TELEGRAPH' ? (f % 2 === 0 ? -1 : 1) : wave;
+      const bloat = pulse2 ? 1 : 0;
+      rect(cx - 5 - bloat, cy - 6 + bob, 10 + bloat * 2, 10, '#9A3412');
+      rect(cx - 4, cy - 4 + bob, 8, 7, state === 'ATTACK' ? '#FB7185' : '#EA580C');
+      rect(cx - 2, cy + 4 + bob, 4, 4, '#F97316');
+      put(cx - 1, cy - 2 + bob, '#FDE047');
+      put(cx + 1, cy - 1 + bob, f % 2 === 0 ? '#FFFFFF' : '#FACC15');
+      putGlow(cx - 2, cy + 3 + bob, '#FEF08A');
+      putGlow(cx + 1, cy + 3 + bob, '#FEF08A');
+      if (state === 'TELEGRAPH' || state === 'ATTACK') {
+        putGlow(cx - 1 + (f & 1) * 2, cy + 9 + (f % 3), '#F43F5E');
+      }
+      break;
+    }
+    case 'CORRUPT_DRONE': {
+      // 8-frame hovering survey drone with dual thruster flames & scanning laser iris
+      const hov = wave;
+      const eyeOffset = state === 'TELEGRAPH' ? 0 : [-1, 0, 1, 0, -1, 0, 1, 0][f];
+      rect(cx - 7, cy - 4 + hov, 14, 8, '#334155');
+      rect(cx - 5, cy - 6 + hov, 10, 3, '#64748B');
+      rect(cx - 9, cy - 2 + hov, 2, 4, '#0284C7');
+      rect(cx + 7, cy - 2 + hov, 2, 4, '#0284C7');
+      rect(cx - 3 + facing * 2, cy - 1 + hov, 5, 3, '#0F172A');
+      putGlow(cx + facing * 2 + eyeOffset, cy + hov, state === 'TELEGRAPH' ? '#F43F5E' : '#38BDF8');
+      // Thruster plasma plumes cycling in 8 frames
+      const flameH = 2 + (f % 3);
+      rect(cx - 9, cy + 2 + hov, 2, flameH, f % 2 === 0 ? '#38BDF8' : '#E0F2FE');
+      rect(cx + 7, cy + 2 + hov, 2, flameH, f % 2 === 1 ? '#38BDF8' : '#BAE6FD');
+      putGlow(cx - 8, cy + 4 + hov, '#38BDF8');
+      putGlow(cx + 7, cy + 4 + hov, '#38BDF8');
+      break;
+    }
+    case 'SPORE_STALKER': {
+      // 8-frame crouching photophobic flanker with drifting toxic bioluminescent spores
+      const crouch = state === 'CHASE' ? 1 : 0;
+      rect(cx - 4, cy - 3 + crouch, 8, 8, '#14532D');
+      rect(cx - 5, cy - 6 + crouch, 10, 4, '#4ADE80');
+      rect(cx - 4, cy + 5, 2, 3 + legA, '#166534');
+      rect(cx + 2, cy + 5, 2, 3 + legB, '#166534');
+      putGlow(cx + facing * 2, cy - 1 + crouch, '#FEF08A');
+      const spX = [-6, -5, -4, -5, -6, -7, -6, -5][f];
+      const spY = [-8, -9, -8, -7, -8, -9, -10, -9][f];
+      putGlow(cx + spX, cy + spY, '#A3E635');
+      putGlow(cx - spX - 1, cy + spY + 1, pulse2 ? '#84CC16' : '#BEF264');
+      break;
+    }
+    case 'AUTONOMOUS_SAPPER': {
+      // 8-frame heavy industrial sapper with rotating shoulder bore & sparking frontal riot shield
+      const walkBob = legA;
+      rect(cx - 6, cy - 5 + walkBob, 12, 11, '#78350F');
+      rect(cx - 5, cy - 7 + walkBob, 10, 3, '#F59E0B');
+      rect(cx - 4, cy + 6, 3, 3 + legA, '#451A03');
+      rect(cx + 1, cy + 6, 3, 3 + legB, '#451A03');
+      put(cx + facing * 2, cy - 3 + walkBob, '#F43F5E');
+      // Rotating shoulder drill cone
+      rect(cx - facing * 7, cy - 4 + walkBob, 3, 4, '#94A3B8');
+      put(cx - facing * 8, cy - 3 + (f % 2), '#FACC15');
+      if (state !== 'STUNNED') {
+        const sx = cx + facing * 6;
+        rect(sx - 1, cy - 7 + walkBob, 3, 14, '#CBD5E1');
+        rect(sx, cy - 5 + walkBob, 1, 10, '#FACC15');
+        putGlow(sx + facing, cy - 5 + (f % 10), f % 2 === 0 ? '#38BDF8' : '#FFFFFF');
+      }
+      break;
+    }
+    case 'CRYSTAL_MIMIC': {
+      if (state === 'DISGUISED') {
+        rect(cx - 10, cy - 10, 20, 20, disguiseColor);
+        rect(cx - 8, cy - 8, 16, 2, '#FFFFFF');
+        // Subtle 8-frame predatory eye slit blink
+        if (f === 0 || f === 1) {
+          rect(cx - 3, cy - 2, 6, 2, '#09090B');
+          putGlow(cx + (f === 1 ? 1 : -1), cy - 1, '#F43F5E');
+        }
+      } else {
+        const jaw = Math.abs(wave) + 1;
+        rect(cx - 6, cy - 6 - Math.floor(jaw / 2), 12, 6, '#6B21A8');
+        rect(cx - 6, cy + 1 + Math.floor(jaw / 2), 12, 5, '#581C87');
+        rect(cx - 4, cy - 8, 8, 3, '#C084FC');
+        rect(cx - 4, cy - 1, 8, 3 + jaw, '#09090B');
+        // Gleaming jagged crystal teeth
+        put(cx - 3, cy - 1, '#FFFFFF');
+        put(cx, cy - 1, '#FFFFFF');
+        put(cx + 3, cy - 1, '#FFFFFF');
+        put(cx - 2, cy + 2 + jaw, '#FACC15');
+        put(cx + 2, cy + 2 + jaw, '#FACC15');
+        putGlow(cx - 2, cy - 4, '#FACC15');
+        putGlow(cx + 2, cy - 4, '#FACC15');
+      }
+      break;
+    }
+    case 'CHRONOLITH_WRAITH': {
+      const floatY = wave;
+      const phaseX = step;
+      // Ghostly temporal afterimage lagging behind
+      rect(cx - 5 - facing * 3, cy - 7 - floatY, 8, 10, 'rgba(219, 39, 119, 0.45)');
+      rect(cx - 5, cy - 8 + floatY, 10, 13, '#831843');
+      rect(cx - 3, cy - 10 + floatY, 6, 3, '#F472B6');
+      rect(cx - 4, cy + 4 + floatY, 2, 4 + (f & 1), '#DB2777');
+      rect(cx + 2, cy + 4 + floatY, 2, 4 + (1 - (f & 1)), '#DB2777');
+      putGlow(cx - 2, cy - 4 + floatY, '#67E8F9');
+      putGlow(cx + 1, cy - 4 + floatY, '#67E8F9');
+      putGlow(cx - 7 + Math.sign(phaseX), cy + floatY, '#F472B6');
+      putGlow(cx + 6 - Math.sign(phaseX), cy - floatY, '#E879F9');
+      break;
+    }
+    case 'HIVE_ARCHON': {
+      const p = pulse2 ? 0 : 1;
+      const orbX = Math.round(Math.cos((f / 8) * Math.PI * 2) * 9);
+      const orbY = Math.round(Math.sin((f / 8) * Math.PI * 2) * 4);
+      rect(cx - 7, cy - 7 + p, 14, 13, '#581C87');
+      rect(cx - 5, cy - 9 + p, 10, 3, '#E879F9');
+      rect(cx - 9, cy - 3 + p + (f & 1), 2, 7, '#A855F7');
+      rect(cx + 7, cy - 3 + p + (1 - (f & 1)), 2, 7, '#A855F7');
+      rect(cx - 3, cy - 3 + p, 6, 6, '#0F172A');
+      putGlow(cx, cy + p, state === 'TELEGRAPH' ? '#F43F5E' : '#FACC15');
+      putGlow(cx + orbX, cy - 4 + orbY, '#67E8F9');
+      putGlow(cx - orbX, cy + 3 - orbY, '#E879F9');
+      break;
+    }
+  }
+
+  const [canvas, ctx] = createPixelCanvas(S, S);
+  if (hitFlash) {
+    ctx.fillStyle = '#FFFFFF';
+    for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) if (grid[y][x] !== null) ctx.fillRect(x, y, 1, 1);
+    return setCached(key, canvas);
+  }
+  for (let y = 0; y < S; y++) {
+    for (let x = 0; x < S; x++) {
+      if (glow[y][x]) {
+        ctx.fillStyle = glow[y][x]!;
+        ctx.fillRect(x, y, 1, 1);
+      }
+    }
+  }
+  ctx.fillStyle = '#09090B';
+  for (let y = 0; y < S; y++) {
+    for (let x = 0; x < S; x++) {
+      if (grid[y][x] !== null) continue;
+      if (
+        (x > 0 && grid[y][x - 1] !== null) ||
+        (x < S - 1 && grid[y][x + 1] !== null) ||
+        (y > 0 && grid[y - 1][x] !== null) ||
+        (y < S - 1 && grid[y + 1][x] !== null)
+      ) {
+        ctx.fillRect(x, y, 1, 1);
+      }
+    }
+  }
+  for (let y = 0; y < S; y++) {
+    for (let x = 0; x < S; x++) {
+      if (grid[y][x]) {
+        ctx.fillStyle = grid[y][x]!;
+        ctx.fillRect(x, y, 1, 1);
+      }
+    }
+  }
+  if (state === 'STUNNED') {
+    ctx.fillStyle = f % 2 === 0 ? '#FACC15' : '#FFFFFF';
+    ctx.fillRect(cx - 5 + f4 * 3, 2, 2, 2);
+  }
   return setCached(key, canvas);
 }

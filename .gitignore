@@ -7,5 +7,7 @@ coverage/
 .env*
 !.env.example
 
-# Mobile / Android build tree & APK stay local (PC version repository)
-mobile/
+# Android native Gradle build tree & compiled APK stay local; mobile/src/ is tracked for unified web/PWA auto-mobile
+mobile/android/
+mobile/output/
+mobile/build_apk.bat

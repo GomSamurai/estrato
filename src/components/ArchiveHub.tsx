@@ -4,6 +4,8 @@ import {
   ArchiveSave,
   ArtifactId,
   ChassisId,
+  CosmeticId,
+  CosmeticSlot,
   COYOTE_CRUSH_FRAMES,
   GadgetId,
   MaterialId,
@@ -25,6 +27,7 @@ import {
   RIG_UPGRADES,
   STRATA,
 } from '../data/catalog';
+import { COSMETICS, DEFAULT_OPERATOR_COSMETICS, getCosmeticDef, getCosmeticsBySlot } from '../data/cosmetics';
 import {
   ARCHITECT_EPILOGUE,
   ARTIFACT_MILESTONES,
@@ -38,26 +41,35 @@ import {
   MATERIALS,
   RELICS,
 } from '../data/crafting';
+import { ELEVATOR_STATIONS, getReconstructionCost } from '../data/elevators';
 import { CAMPAIGN_CHAPTERS, NPC_DOSSIERS, SPEAKER_PROFILES, STORY_TRANSMISSIONS } from '../data/story';
 import {
   buyChassisUnlock,
+  buyOperatorCosmetic,
+  buyOperatorFieldKit,
+  buyOperatorUpgrade,
+  canAffordBodyReconstruction,
   canAffordMaterials,
   claimArtifactMilestone,
   claimChallengeReward,
   claimContractReward,
   craftGadget,
   craftRelic,
+  equipOperatorCosmetic,
   getBestDepth,
   getChallengeProgressValue,
   getMaxBeltSlots,
   getMaxRelicSlots,
   getOperatorMasteryRank,
+  getOperatorProfile,
   getXpForNextLevel,
   refreshCompletedContracts,
   saveArchive,
+  selectOperatorChassis,
   setBeltSlot,
   toggleEquipRelic,
 } from '../storage/archive';
+import { ENEMY_SPECIES_ORDER, ENEMY_SPECS } from '../data/enemies';
 import { drawCharacterAccessory, drawExoRigAvatar } from '../engine/renderer';
 import { createScarfNodes, stepScarfNodes } from '../engine/fx';
 import {
@@ -70,6 +82,8 @@ import {
   getCryoSlagBlockSprite,
   getCryoVentBlockSprite,
   getCrystalBlockSprite,
+  getElevatorGateSprite,
+  getEnemyPixelSprite,
   getExoRigPixelSprite,
   getGasPocketBlockSprite,
   getGeodeBlockSprite,
@@ -107,13 +121,14 @@ type ArchiveTab =
   | 'SHOP'
   | 'FORGE'
   | 'CHASSIS'
+  | 'STYLE'
   | 'CALIBRATION'
   | 'CATALOG'
   | 'CHALLENGES'
   | 'CAMPAIGN'
   | 'ARTIFACTS'
   | 'DISCOVERIES';
-type DiscoveryFilter = 'ALL' | 'MINERALS' | 'LORE' | 'NPCS' | 'CODEX';
+type DiscoveryFilter = 'ALL' | 'MINERALS' | 'ENEMIES' | 'LORE' | 'NPCS' | 'CODEX';
 type ModuleFilter = 'ALL' | 'PIROLITICO' | 'BALISTICO' | 'PARASITO' | 'CUANTICO' | 'OVERCHARGE';
 type PreviewMode = 'IDLE' | 'WALK' | 'DRILL_STRIKE' | 'OVERDRIVE';
 
@@ -215,7 +230,8 @@ const ChassisPreviewMini: React.FC<{
   const scarfRef = useRef(createScarfNodes(0, 0, 6));
   useEffect(() => {
     let id = 0;
-    const tick = (now: number) => {
+    let lastDraw = 0;
+    const renderOp = (now: number) => {
       const c = ref.current;
       if (c) {
         const ctx = c.getContext('2d');
@@ -223,7 +239,7 @@ const ChassisPreviewMini: React.FC<{
           ctx.imageSmoothingEnabled = false;
           ctx.clearRect(0, 0, 56, 56);
           const t = now / 1000;
-          const f = Math.floor(t * 6) & 3;
+          const f = Math.floor(t * 6) & 7;
           if (!locked) {
             stepScarfNodes(scarfRef.current, 0, 0, 1, 2.2, 1.5, t, false, chassisId);
             drawCharacterAccessory(ctx, scarfRef.current, 24, 24, 30, false, chassisId, t);
@@ -241,6 +257,14 @@ const ChassisPreviewMini: React.FC<{
           ctx.drawImage(spr, 2, 2, 52, 52);
         }
       }
+    };
+    renderOp(0);
+    if (locked) return;
+    const tick = (now: number) => {
+      if (now - lastDraw >= 110) {
+        lastDraw = now;
+        renderOp(now);
+      }
       id = requestAnimationFrame(tick);
     };
     id = requestAnimationFrame(tick);
@@ -253,6 +277,7 @@ const ChassisPreviewMini: React.FC<{
     upgrades.armorTier,
     upgrades.capacitorTier,
     upgrades.magnetTier,
+    upgrades.tetherTier,
     rigLevel,
     locked,
   ]);
@@ -274,7 +299,8 @@ const MineralSpriteThumb: React.FC<{
   const ref = useRef<HTMLCanvasElement | null>(null);
   useEffect(() => {
     let id = 0;
-    const tick = (now: number) => {
+    let lastDraw = 0;
+    const drawMin = (now: number) => {
       const c = ref.current;
       if (c) {
         const ctx = c.getContext('2d');
@@ -315,6 +341,14 @@ const MineralSpriteThumb: React.FC<{
           ctx.globalAlpha = 1;
         }
       }
+    };
+    drawMin(0);
+    if (!discovered) return;
+    const tick = (now: number) => {
+      if (now - lastDraw >= 140) {
+        lastDraw = now;
+        drawMin(now);
+      }
       id = requestAnimationFrame(tick);
     };
     id = requestAnimationFrame(tick);
@@ -346,9 +380,8 @@ const MaterialCostBadges: React.FC<{
         return (
           <span
             key={mId}
-            className={`inline-flex items-center gap-1 px-1.5 py-0.5 border text-[11px] font-mono tabular-nums ${
-              ok ? 'border-[#2E3846] bg-[#10131C] text-white' : 'border-[#7F1D1D] bg-[#201015] text-[#FDA4AF]'
-            }`}
+            className={`inline-flex items-center gap-1 px-1.5 py-0.5 border text-[11px] font-mono tabular-nums ${ok ? 'border-[#2E3846] bg-[#10131C] text-white' : 'border-[#7F1D1D] bg-[#201015] text-[#FDA4AF]'
+              }`}
             title={def?.name}
           >
             <MaterialIconThumb matId={mId} size={14} />
@@ -374,6 +407,7 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
   const [discoveryFilter, setDiscoveryFilter] = useState<DiscoveryFilter>('ALL');
   const [moduleFilter, setModuleFilter] = useState<ModuleFilter>('ALL');
   const [previewMode, setPreviewMode] = useState<PreviewMode>('IDLE');
+  const [cosmeticSlot, setCosmeticSlot] = useState<CosmeticSlot>('CAPE');
   const [activeBeltPicker, setActiveBeltPicker] = useState<number>(0);
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -394,17 +428,11 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
     onUpdateArchive(next);
   };
 
-  const rawRig = (archive.rigUpgrades || {}) as Partial<RigUpgrades>;
-  const rigUpgrades: RigUpgrades = {
-    drillTier: rawRig.drillTier ?? 0,
-    thrusterTier: rawRig.thrusterTier ?? 0,
-    tankTier: rawRig.tankTier ?? 0,
-    armorTier: rawRig.armorTier ?? 0,
-    capacitorTier: rawRig.capacitorTier ?? 0,
-    magnetTier: rawRig.magnetTier ?? 0,
-  };
-  const rigLevel = Math.max(1, archive.rigLevel || 1);
-  const currentXp = archive.xp || 0;
+  const activeOp = getOperatorProfile(archive, archive.selectedChassis);
+  const equippedCosmetics = activeOp.equippedCosmetics || DEFAULT_OPERATOR_COSMETICS;
+  const rigUpgrades: RigUpgrades = activeOp.rigUpgrades;
+  const rigLevel = Math.max(1, activeOp.level || 1);
+  const currentXp = activeOp.xp || 0;
   const prevLevelXp = rigLevel <= 1 ? 0 : getXpForNextLevel(rigLevel - 1);
   const nextLevelXp = getXpForNextLevel(rigLevel);
   const xpProgress =
@@ -417,7 +445,7 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
   const maxBeltSlots = getMaxBeltSlots(archive);
 
   useEffect(() => {
-    if (tab !== 'SHOP') return;
+    if (tab !== 'SHOP' && tab !== 'STYLE') return;
     let animId = 0;
     const renderPreview = (now: number) => {
       const canvas = previewCanvasRef.current;
@@ -459,12 +487,46 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
             previewMode === 'DRILL_STRIKE' ? 2 : 0,
             t,
             isOd,
-            archive.selectedChassis
+            archive.selectedChassis,
+            equippedCosmetics.cape
           );
           const rx = Math.round(w * 0.5);
           const ry = Math.round(h * 0.45 + bob);
 
-          drawCharacterAccessory(ctx, scarfRef.current, rx - 14, ry - 10, 95, isOd, archive.selectedChassis, t);
+          if (equippedCosmetics.trail && equippedCosmetics.trail !== 'COS_TRAIL_NONE') {
+            const paletteMap: Record<string, string[]> = {
+              COS_TRAIL_DUST_GOLD: ['#F59E0B', '#FEF08A'],
+              COS_TRAIL_CRYO_MIST: ['#38BDF8', '#E0F2FE'],
+              COS_TRAIL_MAGMA_DROPS: ['#EA580C', '#FACC15'],
+              COS_TRAIL_PLASMA_ARC: ['#C084FC', '#38BDF8'],
+              COS_TRAIL_STARLIGHT: ['#F472B6', '#FEF08A', '#38BDF8'],
+            };
+            const cols = paletteMap[equippedCosmetics.trail] || ['#38BDF8'];
+            for (let p = 0; p < 10; p++) {
+              const phase = (t * 1.9 + p * 0.23) % 1;
+              const px = Math.round(rx - 14 - phase * 62 + Math.sin(t * 6 + p * 1.7) * 5);
+              const py = Math.round(ry + 12 + Math.cos(t * 5 + p * 2.1) * 14 - phase * 18);
+              const sz = p % 3 === 0 ? 4 : 3;
+              ctx.fillStyle = cols[p % cols.length];
+              ctx.globalAlpha = Math.max(0.15, 1 - phase);
+              ctx.fillRect(px, py, sz, sz);
+            }
+            ctx.globalAlpha = 1;
+          }
+
+          drawCharacterAccessory(
+            ctx,
+            scarfRef.current,
+            rx - 14,
+            ry - 10,
+            95,
+            isOd,
+            archive.selectedChassis,
+            t,
+            equippedCosmetics.cape,
+            previewMode === 'WALK' ? 2 : 0,
+            isOd
+          );
 
           const pose: RigPose = previewMode === 'OVERDRIVE' ? 'DRILL_STRIKE' : previewMode;
 
@@ -487,6 +549,7 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
             overdriveActive: isOd,
             oxygenRatio: 1,
             showO2Ring: true,
+            cosmetics: equippedCosmetics,
           });
           ctx.restore();
 
@@ -511,30 +574,38 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
     rigUpgrades.armorTier,
     rigUpgrades.capacitorTier,
     rigUpgrades.magnetTier,
+    rigUpgrades.tetherTier,
+    rigUpgrades.fluidSealTier,
+    rigUpgrades.combatTier,
+    equippedCosmetics.cape,
+    equippedCosmetics.headgear,
+    equippedCosmetics.aura,
+    equippedCosmetics.trail,
   ]);
 
   const buyRigUpgrade = (key: keyof RigUpgrades, cost: number) => {
-    const curTier = rigUpgrades[key] || 0;
     const upgDef = RIG_UPGRADES.find((u) => u.key === key);
-    const reqDepth = upgDef ? (upgDef.minDepths?.[curTier] ?? 0) : 0;
-    if (curTier >= 5 || getBestDepth(archive) < reqDepth || archive.isotopes < cost) return;
+    const reqDepth = upgDef ? (upgDef.minDepths?.[rigUpgrades[key] ?? 0] ?? 0) : 0;
+    const next = buyOperatorUpgrade(archive, archive.selectedChassis, key, cost, reqDepth);
+    if (!next) return;
     soundEngine.init();
     soundEngine.playSeismicSeal();
-    commit({
-      ...archive,
-      isotopes: archive.isotopes - cost,
-      rigUpgrades: {
-        ...rigUpgrades,
-        [key]: curTier + 1,
-      },
-    });
+    onUpdateArchive(next);
+  };
+
+  const buyFieldKit = (isoCost: number, gadgetsToAdd: Partial<Record<GadgetId, number>>) => {
+    const next = buyOperatorFieldKit(archive, archive.selectedChassis, isoCost, gadgetsToAdd);
+    if (!next) return;
+    soundEngine.init();
+    soundEngine.playSeismicSeal();
+    onUpdateArchive(next);
   };
 
   const selectChassis = (id: ChassisId) => {
     if (!archive.unlockedChassis.includes(id)) return;
     soundEngine.init();
     soundEngine.playUiClick();
-    commit({ ...archive, selectedChassis: id });
+    onUpdateArchive(selectOperatorChassis(archive, id));
   };
 
   const buyInfra = (
@@ -650,6 +721,7 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
               ['SHOP', 'Equipo (0–5)'],
               ['FORGE', 'Taller y Reliquias'],
               ['CHASSIS', `Personajes (${archive.unlockedChassis.length}/${CHASSIS_LIST.length})`],
+              ['STYLE', 'Estética'],
               ['CALIBRATION', 'Infraestructura'],
               ['CATALOG', `Módulos (${archive.unlockedModules.length}/${MODULES.length})`],
               ['CHALLENGES', `Retos${claimableChallengesCount + claimableContractsCount > 0 ? ` (${claimableChallengesCount + claimableContractsCount}!)` : ''}`],
@@ -664,11 +736,10 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
                 soundEngine.playUiClick();
                 setTab(id);
               }}
-              className={`px-3 py-1.5 font-pixel text-[10px] border-2 transition-colors cursor-pointer whitespace-nowrap ${
-                tab === id
+              className={`px-3 py-1.5 font-pixel text-[10px] border-2 transition-colors cursor-pointer whitespace-nowrap ${tab === id
                   ? 'border-[#EE4E34] bg-[#241517] text-[#FACC15]'
                   : 'border-[#232530] bg-[#14151C] text-[#A1A1AA] hover:text-white hover:border-[#3F4354]'
-              }`}
+                }`}
             >
               {label}
             </button>
@@ -684,14 +755,35 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
             <div className="space-y-6">
               <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b-2 border-[#232530] pb-4">
                 <div>
-                  <h1 className="font-display text-3xl font-bold text-white">Tienda de Equipo y Evolución</h1>
+                  <h1 className="font-display text-3xl font-bold text-white">Equipo e Inventario de {activeChassis.callsign}</h1>
                   <p className="text-sm text-[#A1A1AA] mt-1">
-                    Seis subsistemas mejorables hasta Grado 5. Cada avance transforma las capacidades y el sprite de tu Exo-Rig.
+                    Cada operador tiene su propio nivel, inventario y mejoras independientes ({RIG_UPGRADES.length} subsistemas).
                   </p>
                 </div>
                 <div className="font-pixel text-xs tabular-nums text-[#FACC15]">
-                  SALDO: {archive.isotopes} ISÓTOPOS
+                  SALDO EXPEDICIÓN: {archive.isotopes} ISÓTOPOS
                 </div>
+              </div>
+
+              {/* Per-Operator Selector Strip */}
+              <div className="flex flex-wrap items-center gap-2 p-2 pixel-panel bg-[#101117]">
+                <span className="font-pixel text-[9px] text-[#8E92A4] px-1">OPERADOR ACTIVO:</span>
+                {CHASSIS_LIST.filter((c) => archive.unlockedChassis.includes(c.id)).map((c) => {
+                  const prof = getOperatorProfile(archive, c.id);
+                  const isSel = c.id === archive.selectedChassis;
+                  return (
+                    <button
+                      key={c.id}
+                      onClick={() => selectChassis(c.id)}
+                      className={`px-2.5 py-1 border font-pixel text-[10px] cursor-pointer flex items-center gap-1.5 ${isSel ? 'border-[#FACC15] bg-[#1F1A10] text-white' : 'border-[#2B2D38] bg-[#14151C] text-[#A1A1AA] hover:text-white'
+                        }`}
+                    >
+                      <span style={{ color: c.accentColor }}>●</span>
+                      <span>{c.callsign}</span>
+                      <span className="text-[#38BDF8] font-mono">N{prof.level}</span>
+                    </button>
+                  );
+                })}
               </div>
 
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -732,11 +824,10 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
                           soundEngine.playUiClick();
                           setPreviewMode(pm);
                         }}
-                        className={`py-1.5 font-pixel text-[9px] border cursor-pointer transition-colors ${
-                          previewMode === pm
+                        className={`py-1.5 font-pixel text-[9px] border cursor-pointer transition-colors ${previewMode === pm
                             ? 'border-[#FACC15] bg-[#FACC15]/20 text-[#FACC15]'
                             : 'border-[#2B2D38] bg-[#101117] text-[#A1A1AA] hover:text-white'
-                        }`}
+                          }`}
                       >
                         {label}
                       </button>
@@ -765,8 +856,8 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
                       <span className="text-white">
                         {Math.round(
                           activeChassis.moveSpeedMult *
-                            (1 + rigUpgrades.thrusterTier * 0.08 + Math.min(0.15, (rigLevel - 1) * 0.015)) *
-                            100
+                          (1 + rigUpgrades.thrusterTier * 0.08 + Math.min(0.15, (rigLevel - 1) * 0.015)) *
+                          100
                         )}
                         %
                       </span>
@@ -849,15 +940,85 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
                             <button
                               onClick={() => buyRigUpgrade(upg.key, nextCost)}
                               disabled={!canAfford}
-                              className={`px-4 py-2 font-pixel text-[10px] font-bold cursor-pointer ${
-                                canAfford
+                              className={`px-4 py-2 font-pixel text-[10px] font-bold cursor-pointer ${canAfford
                                   ? 'pixel-btn-primary text-white'
                                   : 'bg-[#20222C] border-2 border-[#2B2D38] text-[#71717A] cursor-not-allowed'
-                              }`}
+                                }`}
                             >
                               {!depthOk ? `REQ. ${reqDepth}M` : 'MEJORAR'}
                             </button>
                           )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Kits de Campo exclusivos del Operador activo */}
+              <div className="space-y-3 pt-2 border-t-2 border-[#232530]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="font-pixel text-[10px] text-[#A3E635]">
+                      SUMINISTROS INMEDIATOS · {activeChassis.callsign}
+                    </div>
+                    <h2 className="font-display text-2xl font-bold text-white">
+                      Kits de Campo del Operador
+                    </h2>
+                  </div>
+                  <span className="font-mono text-xs text-[#A1A1AA]">
+                    Se añaden directamente al inventario y cinturón de este piloto
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                  {[
+                    {
+                      id: 'KIT_SURV',
+                      name: 'Kit Supervivencia',
+                      color: '#38BDF8',
+                      cost: 140,
+                      desc: '+1 Pulmón Portátil O₂ y +1 Ancla Propulsora de escape vertical.',
+                      items: { GAD_O2_CELL: 1, GAD_GRAPPLE_ANCHOR: 1 } as Partial<Record<GadgetId, number>>,
+                    },
+                    {
+                      id: 'KIT_CHEM',
+                      name: 'Kit Bio-Químico',
+                      color: '#4ADE80',
+                      cost: 180,
+                      desc: '+1 Granada Crio-Sifón y +1 Frasco Ácido para dominar fluidos del pozo.',
+                      items: { GAD_CRYO_SIPHON: 1, GAD_ACID_FLASK: 1 } as Partial<Record<GadgetId, number>>,
+                    },
+                    {
+                      id: 'KIT_XENO',
+                      name: 'Kit Anti-Xeno',
+                      color: '#FACC15',
+                      cost: 210,
+                      desc: '+1 Descarga EMP Táctica y +1 Égida Cinética contra hostiles de alto IQ.',
+                      items: { GAD_EMP_PULSE: 1, GAD_REPAIR_SHIELD: 1 } as Partial<Record<GadgetId, number>>,
+                    },
+                  ].map((kit) => {
+                    const canBuy = archive.isotopes >= kit.cost;
+                    return (
+                      <div key={kit.id} className="pixel-panel p-4 flex flex-col justify-between gap-3">
+                        <div className="space-y-1.5">
+                          <div className="font-pixel text-[10px]" style={{ color: kit.color }}>
+                            PAQUETE OPERATIVO
+                          </div>
+                          <h3 className="font-display text-lg font-bold text-white">{kit.name}</h3>
+                          <p className="text-xs text-[#D4D4D8] leading-relaxed">{kit.desc}</p>
+                        </div>
+                        <div className="pt-2 border-t border-[#232530] flex items-center justify-between gap-2">
+                          <span className="font-pixel text-[11px] text-[#FACC15]">{kit.cost} ISO</span>
+                          <button
+                            type="button"
+                            disabled={!canBuy}
+                            onClick={() => buyFieldKit(kit.cost, kit.items)}
+                            className={`px-3 py-1.5 font-pixel text-[10px] font-bold cursor-pointer ${
+                              canBuy ? 'pixel-btn-primary text-white' : 'bg-[#20222C] border-2 border-[#2B2D38] text-[#71717A] cursor-not-allowed'
+                            }`}
+                          >
+                            COMPRAR KIT
+                          </button>
                         </div>
                       </div>
                     );
@@ -872,14 +1033,34 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
             <div className="space-y-8">
               <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b-2 border-[#232530] pb-4">
                 <div>
-                  <h1 className="font-display text-3xl font-bold text-white">Taller de Forja y Armamento Táctico</h1>
+                  <h1 className="font-display text-3xl font-bold text-white">Forja e Inventario de {activeChassis.callsign}</h1>
                   <p className="text-sm text-[#A1A1AA] mt-1">
-                    Refina minerales en bruto extraídos del subsuelo para forjar Reliquias pasivas y Artilugios activos (teclas 1, 2 y 3).
+                    Las Reliquias forjadas y consumibles del cinturón pertenecen de forma independiente a cada operador.
                   </p>
                 </div>
                 <div className="font-pixel text-xs tabular-nums text-[#FACC15]">
                   SALDO: {archive.isotopes} ISO
                 </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 p-2 pixel-panel bg-[#101117]">
+                <span className="font-pixel text-[9px] text-[#8E92A4] px-1">EQUIPANDO A:</span>
+                {CHASSIS_LIST.filter((c) => archive.unlockedChassis.includes(c.id)).map((c) => {
+                  const prof = getOperatorProfile(archive, c.id);
+                  const isSel = c.id === archive.selectedChassis;
+                  return (
+                    <button
+                      key={c.id}
+                      onClick={() => selectChassis(c.id)}
+                      className={`px-2.5 py-1 border font-pixel text-[10px] cursor-pointer flex items-center gap-1.5 ${isSel ? 'border-[#FACC15] bg-[#1F1A10] text-white' : 'border-[#2B2D38] bg-[#14151C] text-[#A1A1AA] hover:text-white'
+                        }`}
+                    >
+                      <span style={{ color: c.accentColor }}>●</span>
+                      <span>{c.callsign}</span>
+                      <span className="text-[#38BDF8] font-mono">N{prof.level}</span>
+                    </button>
+                  );
+                })}
               </div>
 
               {/* Materials Inventory Bar */}
@@ -917,13 +1098,12 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
                       return (
                         <div
                           key={idx}
-                          className={`px-3 py-1.5 border-2 font-pixel text-[10px] ${
-                            !unlocked
+                          className={`px-3 py-1.5 border-2 font-pixel text-[10px] ${!unlocked
                               ? 'border-[#232530] bg-[#0B0C10] text-[#52525B]'
                               : rDef
-                              ? 'border-[#FACC15] bg-[#1F1A10] text-white'
-                              : 'border-[#383B4A] bg-[#14151C] text-[#A1A1AA]'
-                          }`}
+                                ? 'border-[#FACC15] bg-[#1F1A10] text-white'
+                                : 'border-[#383B4A] bg-[#14151C] text-[#A1A1AA]'
+                            }`}
                         >
                           {!unlocked ? 'BLOQ.' : rDef ? `${rDef.glyph} ${rDef.name}` : `RANURA ${idx + 1}`}
                         </div>
@@ -946,9 +1126,8 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
                     return (
                       <div
                         key={rel.id}
-                        className={`pixel-panel p-4 flex flex-col justify-between gap-3 ${
-                          equipped ? 'border-[#FACC15] bg-[#1C1910]' : ''
-                        }`}
+                        className={`pixel-panel p-4 flex flex-col justify-between gap-3 ${equipped ? 'border-[#FACC15] bg-[#1C1910]' : ''
+                          }`}
                       >
                         <div className="space-y-2">
                           <div className="flex items-center justify-between font-pixel text-[10px]">
@@ -976,9 +1155,8 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
                                 soundEngine.playUiClick();
                                 onUpdateArchive(toggleEquipRelic(archive, rel.id));
                               }}
-                              className={`w-full py-1.5 font-pixel text-[10px] font-bold cursor-pointer ${
-                                equipped ? 'pixel-btn-gold text-[#FACC15]' : 'pixel-btn text-white'
-                              }`}
+                              className={`w-full py-1.5 font-pixel text-[10px] font-bold cursor-pointer ${equipped ? 'pixel-btn-gold text-[#FACC15]' : 'pixel-btn text-white'
+                                }`}
                             >
                               {equipped ? 'DESEQUIPAR' : 'EQUIPAR EN RANURA'}
                             </button>
@@ -993,11 +1171,10 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
                                   onUpdateArchive(next);
                                 }
                               }}
-                              className={`w-full py-1.5 font-pixel text-[10px] font-bold cursor-pointer ${
-                                canForgeRel
+                              className={`w-full py-1.5 font-pixel text-[10px] font-bold cursor-pointer ${canForgeRel
                                   ? 'pixel-btn-primary text-white'
                                   : 'bg-[#20222C] border-2 border-[#2B2D38] text-[#71717A] cursor-not-allowed'
-                              }`}
+                                }`}
                             >
                               {!relDepthOk ? `REQ. ${rel.minDepth}m · FORJAR` : `FORJAR · ${rel.isoCost} ISO`}
                             </button>
@@ -1032,13 +1209,12 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
                             soundEngine.playUiClick();
                             setActiveBeltPicker(slot);
                           }}
-                          className={`px-3 py-1.5 border-2 font-pixel text-[10px] cursor-pointer ${
-                            !unlocked
+                          className={`px-3 py-1.5 border-2 font-pixel text-[10px] cursor-pointer ${!unlocked
                               ? 'border-[#232530] bg-[#0B0C10] text-[#52525B] cursor-not-allowed'
                               : isSel
-                              ? 'border-[#38BDF8] bg-[#102030] text-white'
-                              : 'border-[#383B4A] bg-[#14151C] text-[#D4D4D8]'
-                          }`}
+                                ? 'border-[#38BDF8] bg-[#102030] text-white'
+                                : 'border-[#383B4A] bg-[#14151C] text-[#D4D4D8]'
+                            }`}
                         >
                           [{slot + 1}] {!unlocked ? 'BLOQ.' : gDef ? `${gDef.glyph} ${gDef.shortCode}` : 'VACÍO'}
                         </button>
@@ -1086,11 +1262,10 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
                                   onUpdateArchive(next);
                                 }
                               }}
-                              className={`flex-1 py-1.5 font-pixel text-[10px] font-bold cursor-pointer ${
-                                canAfford
+                              className={`flex-1 py-1.5 font-pixel text-[10px] font-bold cursor-pointer ${canAfford
                                   ? 'pixel-btn-primary text-white'
                                   : 'bg-[#20222C] border-2 border-[#2B2D38] text-[#71717A] cursor-not-allowed'
-                              }`}
+                                }`}
                             >
                               {!gadDepthOk ? `REQ. ${gad.minDepth}m · CREAR` : `CREAR · ${gad.isoCost} ISO`}
                             </button>
@@ -1102,9 +1277,8 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
                                     setBeltSlot(archive, activeBeltPicker, equippedInPicker ? null : gad.id)
                                   );
                                 }}
-                                className={`px-3 py-1.5 font-pixel text-[10px] cursor-pointer ${
-                                  equippedInPicker ? 'pixel-btn-gold text-[#FACC15]' : 'pixel-btn text-white'
-                                }`}
+                                className={`px-3 py-1.5 font-pixel text-[10px] cursor-pointer ${equippedInPicker ? 'pixel-btn-gold text-[#FACC15]' : 'pixel-btn text-white'
+                                  }`}
                               >
                                 {equippedInPicker ? `QUITAR [${activeBeltPicker + 1}]` : `A [${activeBeltPicker + 1}]`}
                               </button>
@@ -1145,25 +1319,25 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
                   const canBuy = !unlocked && depthOk && (c.unlockIsoCost ?? 0) > 0 && archive.isotopes >= (c.unlockIsoCost ?? 0);
                   const masteryRec = archive.operatorMastery?.[c.id];
                   const mastery = getOperatorMasteryRank(masteryRec);
+                  const opProf = getOperatorProfile(archive, c.id);
                   return (
                     <div
                       key={c.id}
-                      className={`pixel-panel p-5 flex flex-col justify-between gap-4 ${
-                        selected ? 'bg-[#1F1517]' : !unlocked ? 'opacity-85' : ''
-                      }`}
+                      className={`pixel-panel p-5 flex flex-col justify-between gap-4 ${selected ? 'bg-[#1F1517]' : !unlocked ? 'opacity-85' : ''
+                        }`}
                       style={selected ? { borderColor: c.accentColor } : undefined}
                     >
                       <div className="flex items-start gap-4">
                         <ChassisPreviewMini
                           chassisId={c.id}
-                          upgrades={rigUpgrades}
-                          rigLevel={rigLevel}
+                          upgrades={opProf.rigUpgrades}
+                          rigLevel={opProf.level}
                           locked={!unlocked}
                         />
                         <div className="space-y-1.5 min-w-0 flex-1">
                           <div className="flex items-center justify-between gap-2">
                             <span className="font-pixel text-[10px]" style={{ color: c.accentColor }}>
-                              {c.code} · {c.role}
+                              {c.code} · {c.role} · NIV.{opProf.level}
                             </span>
                             {selected ? (
                               <span className="font-pixel text-[10px] text-[#FACC15] flex items-center gap-1">
@@ -1206,9 +1380,25 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
                           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-[#A1A1AA] pt-0.5">
                             <span>{c.stats}</span>
                             <span className="text-[#FACC15]">
-                              Rango {mastery.rank} · {mastery.title} ({masteryRec?.runs || 0} runs · {masteryRec?.maxDepth || 0}m · {masteryRec?.blocks || 0} bloq.)
+                              Rango {mastery.rank} · {mastery.title} ({opProf.runs} runs · {opProf.maxDepth}m · {opProf.enemiesEliminated} bajas · {opProf.equippedRelics.length} rel.)
                             </span>
                           </div>
+                          {unlocked && c.personalLogs && c.personalLogs.length > 0 && (
+                            <div className="pt-2 space-y-1.5 border-t border-[#232530]">
+                              <div className="font-pixel text-[9px] text-[#71717A]">ARCHIVOS PERSONALES</div>
+                              {c.personalLogs.map((log, li) => {
+                                const logOpen = opProf.level >= log.minLevel && Math.max(opProf.maxDepth, getBestDepth(archive)) >= log.minDepth;
+                                return (
+                                  <div key={li} className="px-2.5 py-1.5 bg-[#0B0C10]/80 border border-[#232530] text-[11px]">
+                                    <div className="font-pixel text-[8px] text-[#38BDF8]">{log.title}</div>
+                                    <div className={logOpen ? 'text-[#D4D4D8] mt-0.5' : 'text-[#52525B] mt-0.5'}>
+                                      {logOpen ? log.body : `Bloqueado · Requiere Niv.${log.minLevel} y ${log.minDepth}m`}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
                         </div>
                       </div>
 
@@ -1235,11 +1425,10 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
                                 soundEngine.playThermalDud();
                               }
                             }}
-                            className={`px-3 py-1.5 font-pixel text-[10px] border-2 shrink-0 cursor-pointer transition-colors ${
-                              canBuy
+                            className={`px-3 py-1.5 font-pixel text-[10px] border-2 shrink-0 cursor-pointer transition-colors ${canBuy
                                 ? 'pixel-btn-gold text-white'
                                 : 'border-[#232530] bg-[#101117] text-[#52525B] cursor-not-allowed'
-                            }`}
+                              }`}
                           >
                             {!depthOk ? `REQ. ${reqDepth}m · ${c.unlockIsoCost} ISO` : `DESBLOQUEAR · ${c.unlockIsoCost} ISO`}
                           </button>
@@ -1285,11 +1474,11 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
                   },
                   {
                     key: 'elevatorUnlock' as const,
-                    title: 'Ascensor Geológico Profundo',
-                    desc: 'Permite arrancar la Campaña directamente en cotas de 500m, 1000m, 1500m, 2000m o 2500m con módulos compensatorios.',
+                    title: 'Bio-Impresora Eficiente',
+                    desc: 'Reduce un 10% por nivel el coste de Isótopos y minerales para bio-imprimir un cuerpo en ascensores sellados (máx. -30%).',
                     level: archive.infra.elevatorUnlock || 0,
-                    max: 5,
-                    cost: 215 + (archive.infra.elevatorUnlock || 0) * 165,
+                    max: 3,
+                    cost: [450, 1200, 2600][archive.infra.elevatorUnlock || 0] ?? 2600,
                   },
                   {
                     key: 'supplyDrop' as const,
@@ -1351,11 +1540,10 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
                           <button
                             onClick={() => buyInfra(item.key, item.cost, item.max)}
                             disabled={!canAfford}
-                            className={`px-4 py-2 font-pixel text-[10px] font-bold cursor-pointer ${
-                              canAfford
+                            className={`px-4 py-2 font-pixel text-[10px] font-bold cursor-pointer ${canAfford
                                 ? 'pixel-btn-primary text-white'
                                 : 'bg-[#20222C] border-2 border-[#2B2D38] text-[#71717A] cursor-not-allowed'
-                            }`}
+                              }`}
                           >
                             MEJORAR
                           </button>
@@ -1395,11 +1583,10 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
                         soundEngine.playUiClick();
                         setModuleFilter(fid);
                       }}
-                      className={`px-2.5 py-1 font-pixel text-[9px] border cursor-pointer ${
-                        moduleFilter === fid
+                      className={`px-2.5 py-1 font-pixel text-[9px] border cursor-pointer ${moduleFilter === fid
                           ? 'border-[#EE4E34] bg-[#241517] text-[#FACC15]'
                           : 'border-[#2B2D38] bg-[#101117] text-[#A1A1AA] hover:text-white'
-                      }`}
+                        }`}
                     >
                       {label}
                     </button>
@@ -1455,11 +1642,10 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
                               <button
                                 onClick={() => unlockModule(m.id, cost)}
                                 disabled={!canBuyMod}
-                                className={`w-full py-1.5 font-pixel text-[10px] font-bold cursor-pointer ${
-                                  canBuyMod
+                                className={`w-full py-1.5 font-pixel text-[10px] font-bold cursor-pointer ${canBuyMod
                                     ? 'pixel-btn-primary text-white'
                                     : 'bg-[#20222C] border-2 border-[#2B2D38] text-[#71717A] cursor-not-allowed'
-                                }`}
+                                  }`}
                               >
                                 {!modDepthOk ? `REQ. ${reqDepth}m · ${cost} ISO` : `DESBLOQUEAR · ${cost} ISO`}
                               </button>
@@ -1634,27 +1820,29 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
             </div>
           )}
 
-          {/* ==================== TAB 7: MAPA DE CAMPAÑA E HISTORIA (7 CAPÍTULOS) ==================== */}
+          {/* ==================== TAB 7: MAPA DE CAMPAÑA E HISTORIA (8 CAPÍTULOS) ==================== */}
           {tab === 'CAMPAIGN' && (
             <div className="space-y-8">
               <div className="border-b-2 border-[#232530] pb-4">
-                <h1 className="font-display text-3xl font-bold text-white">Expedición de Campaña · 7 Capítulos</h1>
+                <h1 className="font-display text-3xl font-bold text-white">Expedición de Campaña · 8 Capítulos</h1>
                 <p className="text-sm text-[#A1A1AA] mt-1">
-                  Desciende desde la Corteza Industrial hasta el Horizonte de Eventos (3.500m). Salta directamente a cualquier capítulo desbloqueado.
+                  Desciende desde la Corteza Industrial hasta Cámara Cero (5.000m). Construye ascensores ocultos in situ para habilitar la bio-impresión.
                 </p>
               </div>
 
-              {/* 7-Chapter Vertical Progression Map */}
+              {/* 8-Chapter Vertical Progression Map */}
               <div className="space-y-3">
                 {CAMPAIGN_CHAPTERS.map((ch) => {
                   const unlocked = archive.unlockedChapters >= ch.id;
-                  const canJump = ch.depthStart === 0 || (archive.infra.elevatorUnlock || 0) >= ch.id - 1;
+                  const deployDepth = ch.depthStart === 0 ? 0 : ELEVATOR_STATIONS[ch.id - 2]?.depth ?? ch.depthStart;
+                  const elevatorBuilt = deployDepth === 0 || (archive.unlockedElevators || []).includes(deployDepth);
+                  const canAfford = deployDepth === 0 || canAffordBodyReconstruction(archive, deployDepth);
+                  const reconCost = deployDepth > 0 ? getReconstructionCost(deployDepth, archive.infra.elevatorUnlock || 0) : null;
                   return (
                     <div
                       key={ch.id}
-                      className={`pixel-panel p-5 flex flex-col md:flex-row md:items-center justify-between gap-4 ${
-                        !unlocked ? 'opacity-60' : ''
-                      }`}
+                      className={`pixel-panel p-5 flex flex-col md:flex-row md:items-center justify-between gap-4 ${!unlocked ? 'opacity-60' : ''
+                        }`}
                       style={{ borderLeftWidth: 4, borderLeftColor: unlocked ? ch.accentColor : '#2B2D38' }}
                     >
                       <div className="space-y-1.5 min-w-0 flex-1">
@@ -1669,22 +1857,34 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
                         </div>
                         <h2 className="font-display text-2xl font-bold text-white">{ch.name}</h2>
                         <p className="text-xs sm:text-sm text-[#D4D4D8] leading-relaxed">{ch.synopsis}</p>
+                        {reconCost && elevatorBuilt && (
+                          <div className="font-mono text-[10px] text-[#38BDF8]">
+                            Coste de Bio-Impresión ({deployDepth}m): {reconCost.isoCost} ISO
+                            {Object.entries(reconCost.matCost)
+                              .map(([m, amt]) => ` · ${amt} ${m}`)
+                              .join('')}
+                          </div>
+                        )}
                       </div>
 
                       <div className="flex items-center gap-3 shrink-0">
-                        {unlocked && canJump ? (
+                        {elevatorBuilt && canAfford ? (
                           <button
                             onClick={() => {
                               soundEngine.playUiClick();
-                              onLaunchChapter(ch.depthStart);
+                              onLaunchChapter(deployDepth);
                             }}
                             className="pixel-btn-primary px-4 py-2 font-pixel text-[10px] font-bold text-white flex items-center gap-1.5 cursor-pointer"
                           >
-                            <Sparkles className="w-3.5 h-3.5" /> DESPLEGAR EN {ch.depthStart}m
+                            <Sparkles className="w-3.5 h-3.5" />{' '}
+                            {deployDepth === 0 ? 'DESPLEGAR EN 0m' : `BIO-IMPRIMIR EN ${deployDepth}m`}
                           </button>
                         ) : (
                           <span className="pixel-badge text-[#71717A] flex items-center gap-1">
-                            <Lock className="w-3 h-3" /> {unlocked ? 'DESBLOQ. ASCENSOR EN INFRA' : `ALCANZA ${ch.depthStart}m`}
+                            <Lock className="w-3 h-3" />{' '}
+                            {elevatorBuilt
+                              ? `SIN MATERIALES (${reconCost?.isoCost || 0} ISO)`
+                              : `EXCAVA ASCENSOR ${deployDepth}m IN SITU`}
                           </span>
                         )}
                       </div>
@@ -1759,6 +1959,7 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
                         [
                           ['ALL', 'Todo'],
                           ['MINERALS', `Minerales (${MINERAL_SPECS.length})`],
+                          ['ENEMIES', `Xenobiología (${ENEMY_SPECIES_ORDER.length})`],
                           ['LORE', `Bitácora (${LORE_FRAGMENTS.length})`],
                           ['NPCS', `Dossiers (${NPC_DOSSIERS.length})`],
                           ['CODEX', `Códice (${CODEX_ENTRIES.length})`],
@@ -1767,9 +1968,8 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
                         <button
                           key={fid}
                           onClick={() => setDiscoveryFilter(fid)}
-                          className={`px-3 py-1 font-pixel text-[10px] transition-colors cursor-pointer whitespace-nowrap ${
-                            discoveryFilter === fid ? 'bg-[#D94126] text-white' : 'text-[#A1A1AA] hover:text-white'
-                          }`}
+                          className={`px-3 py-1 font-pixel text-[10px] transition-colors cursor-pointer whitespace-nowrap ${discoveryFilter === fid ? 'bg-[#D94126] text-white' : 'text-[#A1A1AA] hover:text-white'
+                            }`}
                         >
                           {flabel}
                         </button>
@@ -1824,9 +2024,8 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
                           return (
                             <div
                               key={spec.kind}
-                              className={`pixel-panel p-4 flex flex-col justify-between gap-3 ${
-                                discovered ? '' : 'opacity-75'
-                              }`}
+                              className={`pixel-panel p-4 flex flex-col justify-between gap-3 ${discovered ? '' : 'opacity-75'
+                                }`}
                             >
                               <div className="flex items-start gap-3.5">
                                 <MineralSpriteThumb kind={spec.kind} discovered={discovered} />
@@ -1968,6 +2167,58 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
                     </section>
                   )}
 
+                  {/* Xenobiology / Intelligent Enemies Catalog */}
+                  {(discoveryFilter === 'ALL' || discoveryFilter === 'ENEMIES') && (
+                    <section className="space-y-4">
+                      <div className="flex items-baseline justify-between">
+                        <h2 className="font-display text-2xl font-bold text-white">Xenobiología y Autómatas Hostiles</h2>
+                        <span className="font-pixel text-[11px] tabular-nums text-[#F43F5E]">
+                          {ENEMY_SPECIES_ORDER.filter((id) => (archive.discoveredEnemies?.[id]?.seen || 0) > 0).length} / {ENEMY_SPECIES_ORDER.length} REGISTRADOS
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        {ENEMY_SPECIES_ORDER.map((spId) => {
+                          const spec = ENEMY_SPECS[spId];
+                          const rec = archive.discoveredEnemies?.[spId];
+                          const seen = Boolean(rec && rec.seen > 0);
+                          return (
+                            <div key={spId} className={`pixel-panel p-4 flex items-start gap-3.5 ${!seen ? 'opacity-75' : ''}`}>
+                              <canvas
+                                ref={(el) => {
+                                  if (!el) return;
+                                  const ctx = el.getContext('2d');
+                                  if (!ctx) return;
+                                  ctx.imageSmoothingEnabled = false;
+                                  ctx.clearRect(0, 0, 48, 48);
+                                  ctx.globalAlpha = seen ? 1 : 0.35;
+                                  ctx.drawImage(getEnemyPixelSprite(spId, 'PATROL', 0, 1, false), 4, 4, 40, 40);
+                                  ctx.globalAlpha = 1;
+                                }}
+                                width={48}
+                                height={48}
+                                className="w-12 h-12 bg-[#0D0E14] border border-[#2B2D38] pixel-canvas shrink-0"
+                              />
+                              <div className="min-w-0 flex-1 space-y-1">
+                                <div className="flex items-center justify-between gap-2 font-pixel text-[9px]">
+                                  <span style={{ color: spec.accentColor }}>{spec.code} · {spec.iqLabel}</span>
+                                  <span className="text-[#A1A1AA]">{spec.minDepth}m+</span>
+                                </div>
+                                <div className="font-display text-lg font-bold text-white">{spec.name}</div>
+                                <p className="text-xs text-[#D4D4D8] leading-relaxed">{spec.autopsyLore}</p>
+                                <div className="text-[11px] text-[#FACC15]">Táctica: {spec.weakness}</div>
+                                {rec && (
+                                  <div className="text-[10px] font-mono text-[#38BDF8] pt-1">
+                                    Avistados: {rec.seen} · Bajas: {rec.killed} · Aplastados: {rec.crushed}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </section>
+                  )}
+
                   {/* Geological Codex */}
                   {(discoveryFilter === 'ALL' || discoveryFilter === 'CODEX') && (
                     <section className="space-y-4">
@@ -1984,9 +2235,8 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
                           return (
                             <div key={entry.id} className="relative">
                               <div
-                                className={`absolute -left-[39px] top-2 w-3 h-3 border-2 ${
-                                  found ? 'bg-[#EE4E34] border-[#FACC15]' : 'bg-[#12131A] border-[#3F3F46]'
-                                }`}
+                                className={`absolute -left-[39px] top-2 w-3 h-3 border-2 ${found ? 'bg-[#EE4E34] border-[#FACC15]' : 'bg-[#12131A] border-[#3F3F46]'
+                                  }`}
                               />
                               <div className="pixel-panel p-4">
                                 <div className="flex items-center gap-3 font-pixel text-[10px] text-[#71717A] tabular-nums">
@@ -2066,20 +2316,18 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
                         return (
                           <div
                             key={ms.id}
-                            className={`pixel-panel p-4 space-y-3 ${
-                              ms.isGrandPrize
+                            className={`pixel-panel p-4 space-y-3 ${ms.isGrandPrize
                                 ? 'border-[#FACC15] bg-[#1B170C]'
                                 : unlocked && !isClaimed
-                                ? 'border-[#A3E635] bg-[#121C10]'
-                                : ''
-                            }`}
+                                  ? 'border-[#A3E635] bg-[#121C10]'
+                                  : ''
+                              }`}
                           >
                             <div className="flex items-start justify-between gap-2">
                               <div>
                                 <div
-                                  className={`font-pixel text-[9px] ${
-                                    ms.isGrandPrize ? 'text-[#FACC15]' : 'text-[#38BDF8]'
-                                  }`}
+                                  className={`font-pixel text-[9px] ${ms.isGrandPrize ? 'text-[#FACC15]' : 'text-[#38BDF8]'
+                                    }`}
                                 >
                                   HITO {Math.min(collectedCount, ms.required)} / {ms.required} ARTEFACTOS
                                 </div>
@@ -2206,6 +2454,232 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
                       })}
                     </div>
                   </section>
+                </div>
+              );
+            })()}
+
+          {/* ==================== TAB 10: ESTÉTICA Y PERSONALIZACIÓN POR OPERADOR ==================== */}
+          {tab === 'STYLE' &&
+            (() => {
+              const bestDepth = getBestDepth(archive);
+              const owned = new Set<CosmeticId>(activeOp.ownedCosmetics || []);
+              const slotLabels: [CosmeticSlot, string][] = [
+                ['CAPE', 'Capas y Alas'],
+                ['HEADGEAR', 'Cascos y Coronas'],
+                ['AURA', 'Auras y Drones'],
+                ['TRAIL', 'Estelas Físicas'],
+              ];
+              const slotItems = getCosmeticsBySlot(cosmeticSlot);
+              const equippedIds: Record<CosmeticSlot, CosmeticId> = {
+                CAPE: equippedCosmetics.cape,
+                HEADGEAR: equippedCosmetics.headgear,
+                AURA: equippedCosmetics.aura,
+                TRAIL: equippedCosmetics.trail,
+              };
+              const rarityColors: Record<string, string> = {
+                COMÚN: '#94A3B8',
+                RARO: '#38BDF8',
+                ÉPICO: '#C084FC',
+                MÍTICO: '#FACC15',
+              };
+              return (
+                <div className="space-y-6">
+                  <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b-2 border-[#232530] pb-4">
+                    <div>
+                      <h1 className="font-display text-3xl font-bold text-white">
+                        Estética e Ingeniería Visual de {activeChassis.callsign}
+                      </h1>
+                      <p className="text-sm text-[#A1A1AA] mt-1">
+                        Cada operador posee su propio armario independiente ({COSMETICS.length - 4} piezas desbloqueables por cota con físicas reactivas en tiempo real).
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-3 font-pixel text-xs tabular-nums">
+                      <span className="text-[#38BDF8]">RÉCORD -{bestDepth}M</span>
+                      <span className="text-[#3F3F46]">·</span>
+                      <span className="text-[#FACC15]">{archive.isotopes} ISO</span>
+                    </div>
+                  </div>
+
+                  {/* Independent Operator Switcher */}
+                  <div className="flex flex-wrap gap-2">
+                    {CHASSIS_LIST.filter((c) => archive.unlockedChassis.includes(c.id)).map((c) => {
+                      const isSel = c.id === archive.selectedChassis;
+                      const prof = getOperatorProfile(archive, c.id);
+                      const countOwned = Math.max(0, (prof.ownedCosmetics?.length || 4) - 4);
+                      return (
+                        <button
+                          key={c.id}
+                          type="button"
+                          onClick={() => selectChassis(c.id)}
+                          className={`px-3 py-1.5 border-2 font-pixel text-[10px] cursor-pointer transition-colors ${
+                            isSel
+                              ? 'border-[#EE4E34] bg-[#241517] text-[#FACC15]'
+                              : 'border-[#232530] bg-[#14151C] text-[#A1A1AA] hover:text-white'
+                          }`}
+                        >
+                          {c.callsign} · {countOwned} pzas
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+                    {/* Sticky Live Physics Preview */}
+                    <div className="lg:col-span-5 pixel-panel p-4 space-y-4">
+                      <div className="flex items-center justify-between">
+                        <span className="font-pixel text-[10px] text-[#38BDF8]">CÁMARA DE FÍSICAS EN VIVO</span>
+                        <span className="font-mono text-[11px] text-[#FACC15]">{activeChassis.name}</span>
+                      </div>
+                      <canvas
+                        ref={previewCanvasRef}
+                        width={240}
+                        height={240}
+                        className="w-full max-w-[260px] mx-auto block border-2 border-[#232530] bg-[#0D0E14] pixel-canvas"
+                      />
+                      <div className="grid grid-cols-4 gap-1.5">
+                        {(['IDLE', 'WALK', 'DRILL_STRIKE', 'OVERDRIVE'] as PreviewMode[]).map((m) => (
+                          <button
+                            key={m}
+                            type="button"
+                            onClick={() => {
+                              soundEngine.playUiClick();
+                              setPreviewMode(m);
+                            }}
+                            className={`px-2 py-1 border font-pixel text-[9px] cursor-pointer ${
+                              previewMode === m
+                                ? 'border-[#38BDF8] bg-[#132433] text-[#38BDF8]'
+                                : 'border-[#232530] bg-[#14151C] text-[#A1A1AA]'
+                            }`}
+                          >
+                            {m === 'IDLE' ? 'Reposo' : m === 'WALK' ? 'Viento' : m === 'DRILL_STRIKE' ? 'Golpe' : 'OVR'}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="grid grid-cols-2 gap-2 text-[11px] font-mono">
+                        {slotLabels.map(([sKey, sTitle]) => {
+                          const def = getCosmeticDef(equippedIds[sKey]);
+                          return (
+                            <div key={sKey} className="p-2 border border-[#232530] bg-[#0E1017]">
+                              <div className="font-pixel text-[8px] text-[#71717A]">{sTitle}</div>
+                              <div className="text-white font-bold truncate" style={{ color: def?.color || '#fff' }}>
+                                {def?.name || 'Estándar'}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Right Column: Slot Selector & Cosmetic Cards */}
+                    <div className="lg:col-span-7 space-y-4">
+                      <div className="flex flex-wrap gap-2">
+                        {slotLabels.map(([sKey, sLabel]) => (
+                          <button
+                            key={sKey}
+                            type="button"
+                            onClick={() => {
+                              soundEngine.playUiClick();
+                              setCosmeticSlot(sKey);
+                            }}
+                            className={`px-3 py-1.5 border-2 font-pixel text-[10px] cursor-pointer ${
+                              cosmeticSlot === sKey
+                                ? 'border-[#FACC15] bg-[#1E1A0E] text-[#FACC15]'
+                                : 'border-[#232530] bg-[#14151C] text-[#A1A1AA] hover:text-white'
+                            }`}
+                          >
+                            {sLabel}
+                          </button>
+                        ))}
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        {slotItems.map((item) => {
+                          const isOwned = owned.has(item.id);
+                          const isEquipped = equippedIds[item.slot] === item.id;
+                          const depthLocked = item.minDepth > bestDepth && !isOwned;
+                          const canAfford = archive.isotopes >= item.isoCost;
+                          const rCol = rarityColors[item.rarity] || '#94A3B8';
+                          return (
+                            <div
+                              key={item.id}
+                              className={`pixel-panel p-4 flex flex-col justify-between gap-3 ${
+                                isEquipped ? 'border-[#FACC15] bg-[#19160D]' : depthLocked ? 'opacity-75' : ''
+                              }`}
+                            >
+                              <div className="space-y-1.5">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span
+                                    className="px-1.5 py-0.5 border font-pixel text-[8px]"
+                                    style={{ borderColor: rCol, color: rCol }}
+                                  >
+                                    {item.rarity}
+                                  </span>
+                                  {item.minDepth > 0 && (
+                                    <span className="font-mono text-[10px] text-[#38BDF8]">
+                                      Cota -{item.minDepth}m
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-2">
+                                  <span
+                                    className="w-3 h-3 border border-white/30 shrink-0"
+                                    style={{ backgroundColor: item.color }}
+                                  />
+                                  <h3 className="font-display text-lg font-bold text-white leading-tight">{item.name}</h3>
+                                </div>
+                                <p className="text-xs text-[#D4D4D8]">{item.desc}</p>
+                                <p className="text-[11px] font-mono text-[#38BDF8]">⚡ {item.physicsNote}</p>
+                              </div>
+
+                              <div className="pt-2 border-t border-[#232530] flex items-center justify-between gap-2">
+                                <span className="font-mono text-xs text-[#FACC15] tabular-nums">
+                                  {item.isoCost === 0 ? 'INCLUIDO' : `${item.isoCost} ISO`}
+                                </span>
+                                {isEquipped ? (
+                                  <span className="pixel-badge border-[#FACC15] text-[#FACC15]">EQUIPADO</span>
+                                ) : isOwned ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const next = equipOperatorCosmetic(archive, archive.selectedChassis, item.id);
+                                      if (!next) return;
+                                      soundEngine.init();
+                                      soundEngine.playUiClick();
+                                      onUpdateArchive(next);
+                                    }}
+                                    className="pixel-btn px-3 py-1 border border-[#38BDF8] text-[#38BDF8] font-pixel text-[10px] cursor-pointer"
+                                  >
+                                    EQUIPAR
+                                  </button>
+                                ) : depthLocked ? (
+                                  <span className="font-pixel text-[9px] text-[#71717A]">DESCUBRE -{item.minDepth}M</span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={!canAfford}
+                                    onClick={() => {
+                                      const next = buyOperatorCosmetic(archive, archive.selectedChassis, item.id);
+                                      if (!next) return;
+                                      soundEngine.init();
+                                      soundEngine.playSeismicSeal();
+                                      onUpdateArchive(next);
+                                    }}
+                                    className={`px-3 py-1 font-pixel text-[10px] border-2 ${
+                                      canAfford
+                                        ? 'pixel-btn-primary text-white border-[#EE4E34] cursor-pointer'
+                                        : 'border-[#2B2D38] bg-[#14151C] text-[#52525B] cursor-not-allowed'
+                                    }`}
+                                  >
+                                    COMPRAR
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
                 </div>
               );
             })()}

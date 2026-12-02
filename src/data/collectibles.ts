@@ -198,16 +198,16 @@ export const ARTIFACTS: ArtifactDef[] = [
   },
   {
     id: 'ART_14',
-    code: 'ART-14 · VII',
+    code: 'ART-14 · VIII',
     name: 'Corona Sub-Cero',
-    stratumId: 7,
+    stratumId: 8,
     rarity: 'MÍTICO',
     color: '#FFFFFF',
     accent: '#FACC15',
     iconShape: 'CROWN',
-    lore: 'La decimocuarta reliquia del Archivo: el sello maestro del Arquitecto Primordial, dormido a 3.400 metros esperando al portador digno.',
-    quote: '«Catorce piezas, siete mundos bajo tierra, una sola canción completa.»',
-    findBonusIso: 150,
+    lore: 'La decimocuarta reliquia del Archivo: el sello maestro del Arquitecto Primordial, dormido a 4.800 metros en Cámara Cero esperando al portador digno.',
+    quote: '«Catorce piezas, ocho mundos bajo tierra, una sola canción completa.»',
+    findBonusIso: 220,
     findBonusMat: 'alabastro',
   },
 ];
@@ -250,7 +250,7 @@ export const ARTIFACT_MILESTONES: ArtifactMilestoneDef[] = [
     id: 'ART_M4_GRAND',
     required: 14,
     title: 'CORONA DEL ARQUITECTO (Lote Completo)',
-    subtitle: 'Reúne los 14 artefactos de los 7 Estratos',
+    subtitle: 'Reúne los 14 artefactos de los 8 Estratos',
     rewardIso: 1500,
     rewardCores: 5,
     rewardMats: { ferrita: 6, cuarzo: 6, ignita: 6, titanio: 6, eter: 6, alabastro: 6 },
@@ -262,9 +262,9 @@ export const ARTIFACT_MILESTONES: ArtifactMilestoneDef[] = [
 
 export const ARCHITECT_EPILOGUE = {
   title: 'EPÍLOGO DEL ARCHIVO · SELLO COMPLETO 14/14',
-  subtitle: 'Transmisión Final Desbloqueada · Horizonte Sub-Cero',
+  subtitle: 'Transmisión Final Desbloqueada · Cámara Cero Sub-5.000',
   lines: [
-    'Al ensamblar los catorce fragmentos sobre la consola del Archivo, los siete estratos responden con un único acorde armónico desde tres mil quinientos metros bajo el suelo.',
+    'Al ensamblar los catorce fragmentos sobre la consola del Archivo, los ocho estratos responden con un único acorde armónico desde cinco mil metros bajo el suelo.',
     'La Directora Vance confirma que la actividad sísmica de la superficie ha entrado en fase estable por primera vez desde 2149. El Pozo 09 ya no es una cicatriz: es el metrónomo que sostiene el planeta.',
     'Tu Exo-Rig porta desde ahora la Corona del Arquitecto: el subsuelo reconoce tu paso.',
   ],

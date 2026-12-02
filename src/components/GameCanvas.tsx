@@ -13,10 +13,13 @@ import {
   GameMode,
   GRID_COLS,
   HazardType,
+  InRunCinematicEvent,
   KeyBindings,
   MaterialBag,
   MaterialId,
+  NearbyElevatorHint,
   OVERDRIVE_DURATION_FRAMES,
+  PendingElevatorPrompt,
   RadarMilestone,
   RelicId,
   RmbDragPreview,
@@ -31,13 +34,17 @@ import {
 import { ARCHETYPE_COLORS, CHASSIS_LIST, MODULES, OVERCHARGES, RIG_UPGRADES } from '../data/catalog';
 import { ARTIFACTS } from '../data/collectibles';
 import { CONTRACT_POOL, EMPTY_MATERIAL_BAG, GADGETS, MATERIALS, RELICS, TRIAL_DEFS } from '../data/crafting';
+import { ELEVATOR_STATIONS, getReconstructionCost } from '../data/elevators';
 import { SPEAKER_PROFILES } from '../data/story';
 import { BifurcationOffer, BreachOffer, EstratoSimulation, InputState } from '../engine/simulation';
 import { formatActionKeys, formatKeyCode, isActionHeld, isCodeBoundToAction } from '../storage/controls';
+import { getOperatorProfile } from '../storage/archive';
 import { getArtifactIconSprite, getCharacterPortraitSprite, getMaterialIconSprite } from '../engine/pixelArt';
-import { renderSimulation, screenPointToGridCell } from '../engine/renderer';
+import { getPlayerScreenPos, renderSimulation, screenPointToGridCell } from '../engine/renderer';
 import { soundEngine } from '../engine/audio';
 import { ControlsModal } from './ControlsModal';
+import { InRunCinematicOverlay } from './InRunCinematicOverlay';
+import { StorySceneCanvas } from './StorySceneCanvas';
 import { TacticalGuideModal } from './TacticalGuideModal';
 
 const PortraitCanvas: React.FC<{ speaker: StorySpeaker; frame: number; size?: number }> = ({
@@ -131,14 +138,14 @@ function computeRmbDragDirection(
   const progress = Math.min(1, Math.hypot(dx, dy) / threshold);
   const preview: RmbDragPreview | null = target
     ? {
-        r: target.r1,
-        c: target.c1,
-        targetR: target.r2,
-        targetC: target.c2,
-        dirX: target.c2 !== target.c1 ? (target.c2 > target.c1 ? 1 : -1) : 0,
-        dirY: target.r2 !== target.r1 ? (target.r2 > target.r1 ? 1 : -1) : 0,
-        progress,
-      }
+      r: target.r1,
+      c: target.c1,
+      targetR: target.r2,
+      targetC: target.c2,
+      dirX: target.c2 !== target.c1 ? (target.c2 > target.c1 ? 1 : -1) : 0,
+      dirY: target.r2 !== target.r1 ? (target.r2 > target.r1 ? 1 : -1) : 0,
+      progress,
+    }
     : null;
   return { dirX, dirY, preview, threshold };
 }
@@ -149,6 +156,7 @@ interface GameCanvasProps {
   chassis: ChassisId;
   ascension: number;
   startDepth?: number;
+  reconstructedFromElevator?: boolean;
   trialId?: TrialId;
   skipSeenDialogues?: boolean;
   enableTutorial?: boolean;
@@ -162,6 +170,14 @@ interface GameCanvasProps {
   soundEnabled: boolean;
   onToggleSound: () => void;
   onFinishRun: (summary: RunSummary, discoveredCodex: string[]) => string[];
+  onElevatorBuilt?: (
+    depth: number,
+    archiveIsoSpent: number,
+    archiveMatSpent: Partial<MaterialBag>,
+    isCorporateFunded: boolean
+  ) => void;
+  onCinematicSeen?: (id: string) => void;
+  onContinueFromElevator?: (depth: number) => void;
   onExitToTitle: () => void;
   onGoToArchive: () => void;
   onRestartRun: () => void;
@@ -225,6 +241,7 @@ interface HudSnapshot {
   isFallingPlayer: boolean;
   resonanceCharge: number;
   tacticalReadyRatio: number;
+  tetherReadyRatio: number;
   overheadDangerDist: number;
   hasArchitectCrown: boolean;
   artifactNearby: boolean;
@@ -237,6 +254,12 @@ interface HudSnapshot {
     timer: number;
   } | null;
   discoveredArtifactsCount: number;
+  pendingElevator: PendingElevatorPrompt | null;
+  nearbyElevatorHint: NearbyElevatorHint | null;
+  pendingCinematic: InRunCinematicEvent | null;
+  bankedMaterials: MaterialBag;
+  combinedIsotopesPool: number;
+  combinedMaterialsPool: MaterialBag;
 }
 
 export const GameCanvas: React.FC<GameCanvasProps> = ({
@@ -245,6 +268,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   chassis,
   ascension,
   startDepth = 0,
+  reconstructedFromElevator = false,
   trialId,
   skipSeenDialogues = false,
   enableTutorial = false,
@@ -258,6 +282,9 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   soundEnabled,
   onToggleSound,
   onFinishRun,
+  onElevatorBuilt,
+  onCinematicSeen,
+  onContinueFromElevator,
   onExitToTitle,
   onGoToArchive,
   onRestartRun,
@@ -276,14 +303,18 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   const [paused, setPaused] = useState(false);
   const [showControls, setShowControls] = useState(false);
   const [showGuide, setShowGuide] = useState(false);
+  const [grappleAimActive, setGrappleAimActive] = useState(false);
+  const grappleAimRef = useRef(false);
+  grappleAimRef.current = grappleAimActive;
   const [hudInfoBanner, setHudInfoBanner] = useState<{ title: string; desc: string; color: string } | null>(null);
   const hudInfoTimerRef = useRef<number | null>(null);
+  const lastDockTouchMsRef = useRef(0);
   const showHudInfo = (title: string, desc: string, color = '#38BDF8') => {
     setHudInfoBanner({ title, desc, color });
     if (hudInfoTimerRef.current !== null) window.clearTimeout(hudInfoTimerRef.current);
     hudInfoTimerRef.current = window.setTimeout(() => setHudInfoBanner(null), 4200);
   };
-  const [controlsModalSection, setControlsModalSection] = useState<'KEYBOARD' | 'MOBILE' | null>(null);
+  const [controlsModalSection, setControlsModalSection] = useState<'KEYBOARD' | 'MOBILE' | 'VISUAL' | null>(null);
   const controlsModalOpenRef = useRef(false);
   controlsModalOpenRef.current = controlsModalSection !== null;
   const showGuideOpenRef = useRef(false);
@@ -306,6 +337,16 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     storyRevealDoneRef.current = true;
     setStoryRevealChars(totalLen ?? 99999);
     setPortraitFrame(0);
+  };
+  const syncNarrativeHud = () => {
+    const sim = simRef.current;
+    if (!sim) return;
+    setHud((prev) => ({
+      ...prev,
+      pendingStory: sim.pendingStory,
+      pendingCinematic: sim.pendingCinematic ? { ...sim.pendingCinematic, lines: [...sim.pendingCinematic.lines] } : null,
+      activeTicker: sim.activeTicker ? { ...sim.activeTicker } : null,
+    }));
   };
   const [hud, setHud] = useState<HudSnapshot>({
     depth: startDepth,
@@ -338,8 +379,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     overdriveTimer: 0,
     overdriveMaxDuration: OVERDRIVE_DURATION_FRAMES,
     dashReadyRatio: 1,
-    belt: [...(archive.equippedBelt || [null, null, null])],
-    equippedRelics: [...(archive.equippedRelics || [])],
+    belt: [...(getOperatorProfile(archive, chassis).equippedBelt || [null, null, null])],
+    equippedRelics: [...(getOperatorProfile(archive, chassis).equippedRelics || [])],
     materialsEarned: { ...EMPTY_MATERIAL_BAG },
     pendingStory: null,
     activeTicker: null,
@@ -358,11 +399,18 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     isFallingPlayer: false,
     resonanceCharge: 0,
     tacticalReadyRatio: 1,
+    tetherReadyRatio: 1,
     overheadDangerDist: 99,
     hasArchitectCrown: Boolean(archive.architectCrownUnlocked),
     artifactNearby: false,
     recentArtifactBanner: null,
     discoveredArtifactsCount: archive.discoveredArtifacts?.length || 0,
+    pendingElevator: null,
+    nearbyElevatorHint: null,
+    pendingCinematic: null,
+    bankedMaterials: { ...EMPTY_MATERIAL_BAG },
+    combinedIsotopesPool: archive.isotopes || 0,
+    combinedMaterialsPool: { ...archive.materials },
   });
 
   const hoveredCellRef = useRef<{ r: number; c: number } | null>(null);
@@ -467,6 +515,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     drill: boolean;
     swapL: boolean;
     swapR: boolean;
+    tether: boolean;
     detonate: boolean;
     reroll: boolean;
     dash: boolean;
@@ -478,6 +527,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     drill: false,
     swapL: false,
     swapR: false,
+    tether: false,
     detonate: false,
     reroll: false,
     dash: false,
@@ -497,7 +547,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   });
   const canvasTouchRef = useRef<{
     id: number;
-    mode: 'BLOCK' | 'FREE' | 'DOWN_DRILL' | 'DONE';
+    mode: 'BLOCK' | 'FREE' | 'DOWN_DRILL' | 'WALL_CLIMB' | 'WALK_HOLD' | 'TURN_AIM' | 'DONE';
     startX: number;
     startY: number;
     startTime: number;
@@ -505,13 +555,21 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     anchorC: number;
     cellSize: number;
     side: -1 | 1;
+    onCharacter: boolean;
+    lastTurnAim?: string;
     fired: boolean;
     airBrakeFired: boolean;
     dashFlicked: boolean;
     downDrillAnchorY: number;
     downDrillCount: number;
   } | null>(null);
-  const lastFreeTapRef = useRef<{ time: number; side: -1 | 1 }>({ time: 0, side: 1 });
+  const touchLongPressTimerRef = useRef<number | null>(null);
+  const lastFreeTapRef = useRef<{ time: number; side: -1 | 1; x: number; y: number }>({
+    time: 0,
+    side: 1,
+    x: 0,
+    y: 0,
+  });
   const lastTouchEndMsRef = useRef<number>(0);
   const sliderTouchRef = useRef<{ id: number; startY: number; width: number; left: number } | null>(null);
 
@@ -542,9 +600,9 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       }
       tick++;
       if (count < totalChars) {
-        count = Math.min(totalChars, count + 2);
+        count = Math.min(totalChars, count + 3);
         setStoryRevealChars(count);
-        if (tick % 3 === 0) soundEngine.playDialogueBlip(st.speaker);
+        if (tick % 4 === 0) soundEngine.playDialogueBlip(st.speaker);
       }
       if (count >= totalChars) {
         storyRevealDoneRef.current = true;
@@ -556,7 +614,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       } else if (tick % 6 === 0) {
         setPortraitFrame((f) => (f === 0 ? 1 : 0));
       }
-    }, 22);
+    }, 12);
     return () => {
       if (storyIntervalRef.current !== null) {
         window.clearInterval(storyIntervalRef.current);
@@ -574,10 +632,12 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       ascension,
       archive,
       startDepth,
+      reconstructedFromElevator,
       trialId,
       skipSeenDialogues,
       enableTutorial,
       onTutorialComplete,
+      onElevatorBuilt,
     });
     simRef.current = sim;
     pausedRef.current = false;
@@ -600,6 +660,14 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         }
         return;
       }
+      if (sim.pendingCinematic) return;
+      if (sim.pendingElevator) {
+        if (e.code === 'Escape') {
+          e.preventDefault();
+          sim.resolveElevatorPrompt(false);
+        }
+        return;
+      }
       const code = e.code;
       const kb = keyBindingsRef.current;
       if (
@@ -611,6 +679,50 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       ) {
         e.preventDefault();
       }
+      // Intercept inputs immediately when a campaign story dialogue modal is open
+      if (sim.pendingStory && !pausedRef.current && !sim.finished && !e.repeat) {
+        const st = sim.pendingStory;
+        if (st.choices && st.choices.length > 0) {
+          if (code === 'Digit1' && st.choices[0]) {
+            e.preventDefault();
+            completeStoryText();
+            sim.resolvePendingStory(st.choices[0].id);
+            syncNarrativeHud();
+            return;
+          }
+          if (code === 'Digit2' && st.choices[1]) {
+            e.preventDefault();
+            completeStoryText();
+            sim.resolvePendingStory(st.choices[1].id);
+            syncNarrativeHud();
+            return;
+          }
+          if ((code === 'Space' || code === 'Enter' || code === 'Tab' || isCodeBoundToAction(kb, 'drill', code)) && !storyRevealDoneRef.current) {
+            e.preventDefault();
+            completeStoryText();
+            return;
+          }
+        } else {
+          if (code === 'Escape' || code === 'Tab') {
+            e.preventDefault();
+            completeStoryText();
+            sim.dismissStoryImmediately();
+            syncNarrativeHud();
+            return;
+          }
+          if (code === 'Space' || code === 'Enter' || isCodeBoundToAction(kb, 'drill', code)) {
+            e.preventDefault();
+            if (!storyRevealDoneRef.current) {
+              completeStoryText();
+            } else {
+              sim.resolvePendingStory();
+              syncNarrativeHud();
+            }
+            return;
+          }
+        }
+        return;
+      }
       if (isCodeBoundToAction(kb, 'pause', code) || code === 'Escape') {
         if (!sim.finished) {
           pausedRef.current = !pausedRef.current;
@@ -618,35 +730,33 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         }
         return;
       }
-      // Intercept inputs cleanly when a campaign story dialogue modal is open
-      if (sim.pendingStory && !pausedRef.current && !sim.finished && !e.repeat) {
-        const st = sim.pendingStory;
-        if (st.choices && st.choices.length > 0) {
-          if (code === 'Digit1' && st.choices[0]) {
-            completeStoryText();
-            sim.resolvePendingStory(st.choices[0].id);
-            return;
-          }
-          if (code === 'Digit2' && st.choices[1]) {
-            completeStoryText();
-            sim.resolvePendingStory(st.choices[1].id);
-            return;
-          }
-          if ((code === 'Space' || code === 'Enter' || isCodeBoundToAction(kb, 'drill', code)) && !storyRevealDoneRef.current) {
-            completeStoryText();
-            return;
-          }
-        } else if (code === 'Space' || code === 'Enter' || isCodeBoundToAction(kb, 'drill', code)) {
-          if (!storyRevealDoneRef.current) {
-            completeStoryText();
-          } else {
-            sim.resolvePendingStory();
-          }
-          return;
-        }
-        return;
-      }
       if (!e.repeat) {
+        if (e.altKey && !e.repeat) {
+          if (isCodeBoundToAction(kb, 'left', code)) {
+            e.preventDefault();
+            sim.turnInPlace(-1, 'LEFT');
+            return;
+          }
+          if (isCodeBoundToAction(kb, 'right', code)) {
+            e.preventDefault();
+            sim.turnInPlace(1, 'RIGHT');
+            return;
+          }
+          if (isCodeBoundToAction(kb, 'up', code)) {
+            e.preventDefault();
+            sim.aimDir = 'UP';
+            sim.turnFeedbackTimer = 16;
+            soundEngine.playUiClick();
+            return;
+          }
+          if (isCodeBoundToAction(kb, 'down', code)) {
+            e.preventDefault();
+            sim.aimDir = 'DOWN';
+            sim.turnFeedbackTimer = 16;
+            soundEngine.playUiClick();
+            return;
+          }
+        }
         if (isCodeBoundToAction(kb, 'drill', code)) edgeQueue.current.drill = true;
         if (isCodeBoundToAction(kb, 'swapLeft', code)) edgeQueue.current.swapL = true;
         if (isCodeBoundToAction(kb, 'swapRight', code)) edgeQueue.current.swapR = true;
@@ -654,6 +764,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         if (isCodeBoundToAction(kb, 'reroll', code)) edgeQueue.current.reroll = true;
         if (isCodeBoundToAction(kb, 'dash', code)) edgeQueue.current.dash = true;
         if (isCodeBoundToAction(kb, 'overdrive', code)) edgeQueue.current.overdrive = true;
+        if (isCodeBoundToAction(kb, 'tether', code) && code !== 'KeyG') edgeQueue.current.tether = true;
         if (isCodeBoundToAction(kb, 'gadget1', code)) edgeQueue.current.gadget1 = true;
         if (isCodeBoundToAction(kb, 'gadget2', code)) edgeQueue.current.gadget2 = true;
         if (isCodeBoundToAction(kb, 'gadget3', code)) edgeQueue.current.gadget3 = true;
@@ -734,19 +845,22 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       const padState = pollGamepad();
 
       if (!pausedRef.current && !sim.finished) {
-        accumulator += frameDt;
+        sim.cinematicSlowMoEnabled = visualSettingsRef.current.cinematicSlowMo !== false;
+        accumulator += frameDt * sim.getEffectiveTimeScale();
         while (accumulator >= DT) {
           const held = keysHeld.current;
           const kb = keyBindingsRef.current;
           const ti = touchInputRef.current;
+          const altHeld = held.has('AltLeft') || held.has('AltRight');
           const input: InputState = {
-            left: isActionHeld(kb, 'left', held) || padState.left || ti.left,
-            right: isActionHeld(kb, 'right', held) || padState.right || ti.right,
-            up: isActionHeld(kb, 'up', held) || padState.up || ti.up,
-            down: isActionHeld(kb, 'down', held) || padState.down || ti.down,
+            left: (!altHeld && isActionHeld(kb, 'left', held)) || padState.left || ti.left,
+            right: (!altHeld && isActionHeld(kb, 'right', held)) || padState.right || ti.right,
+            up: (!altHeld && isActionHeld(kb, 'up', held)) || padState.up || ti.up,
+            down: (!altHeld && isActionHeld(kb, 'down', held)) || padState.down || ti.down,
             drillPressed: edgeQueue.current.drill,
             swapLeftPressed: edgeQueue.current.swapL,
             swapRightPressed: edgeQueue.current.swapR,
+            tetherPressed: edgeQueue.current.tether,
             slamHeld: isActionHeld(kb, 'slam', held) || padState.slam || ti.slam,
             detonatePressed: edgeQueue.current.detonate,
             rerollPressed: edgeQueue.current.reroll,
@@ -759,6 +873,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           edgeQueue.current.drill = false;
           edgeQueue.current.swapL = false;
           edgeQueue.current.swapR = false;
+          edgeQueue.current.tether = false;
           edgeQueue.current.detonate = false;
           edgeQueue.current.reroll = false;
           edgeQueue.current.dash = false;
@@ -815,28 +930,14 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         }, 3200);
       }
 
-      if (canvasFrameRef.current) {
-        const shakeScale = visualSettingsRef.current.screenShake;
-        if (!pausedRef.current && !sim.finished && drillShakeRef.current.timer > 0 && shakeScale > 0) {
-          const tRatio = drillShakeRef.current.timer / 10;
-          const mag = drillShakeRef.current.intensity * tRatio * shakeScale;
-          const sx = (Math.random() * 2 - 1) * mag;
-          const sy = (Math.random() * 2 - 1) * mag;
-          canvasFrameRef.current.style.transform = `translate3d(${sx.toFixed(1)}px, ${sy.toFixed(1)}px, 0)`;
-          drillShakeRef.current.timer--;
-        } else {
-          canvasFrameRef.current.style.transform = 'translate3d(0px, 0px, 0px)';
-        }
-      }
-
-      // High-FPS Unified Virtual-Pixel Canvas Render
+      // Keep DOM frame rock-steady; screen shake stays strictly inside virtual canvas!
       const canvas = canvasRef.current;
       if (canvas) {
         const dpr = Math.min(2, window.devicePixelRatio || 1);
         const rect = canvas.getBoundingClientRect();
         const targetW = Math.max(1, Math.floor(rect.width * dpr));
         const targetH = Math.max(1, Math.floor(rect.height * dpr));
-        if (canvas.width !== targetW || canvas.height !== targetH) {
+        if (Math.abs(canvas.width - targetW) > 1 || Math.abs(canvas.height - targetH) > 1) {
           canvas.width = targetW;
           canvas.height = targetH;
         }
@@ -851,7 +952,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             now / 1000,
             hoveredCellRef.current,
             visualSettingsRef.current,
-            rmbDragPreviewRef.current
+            rmbDragPreviewRef.current,
+            grappleAimRef.current
           );
         }
       }
@@ -921,11 +1023,18 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           isFallingPlayer: sim.playerState === 'falling',
           resonanceCharge: Math.round(sim.resonanceCharge),
           tacticalReadyRatio: sim.getTacticalReadyRatio(),
+          tetherReadyRatio: Math.max(0, Math.min(1, 1 - sim.tetherCooldown / Math.max(1, sim.tetherMaxCooldown))),
           overheadDangerDist: sim.overheadDangerDist,
           hasArchitectCrown: sim.hasArchitectCrown,
           artifactNearby: sim.artifactNearby,
           recentArtifactBanner: sim.recentArtifactBanner ? { ...sim.recentArtifactBanner } : null,
           discoveredArtifactsCount: sim.discoveredArtifacts.length,
+          pendingElevator: sim.pendingElevator ? { ...sim.pendingElevator, matCost: { ...sim.pendingElevator.matCost } } : null,
+          nearbyElevatorHint: sim.nearbyElevatorHint ? { ...sim.nearbyElevatorHint } : null,
+          pendingCinematic: sim.pendingCinematic ? { ...sim.pendingCinematic, lines: [...sim.pendingCinematic.lines] } : null,
+          bankedMaterials: { ...sim.bankedMaterials },
+          combinedIsotopesPool: sim.getCombinedIsotopesPool(),
+          combinedMaterialsPool: sim.getCombinedMaterialsPool(),
         });
       }
 
@@ -943,9 +1052,10 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);
+      clearTouchLongPress();
       soundEngine.setLowOxygen(false);
     };
-  }, [mode, seed, chassis, ascension, startDepth, trialId, skipSeenDialogues]);
+  }, [mode, seed, chassis, ascension, startDepth, trialId, skipSeenDialogues, reconstructedFromElevator]);
 
   const togglePause = () => {
     if (summary) return;
@@ -971,7 +1081,15 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   };
 
   const handleCanvasMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (e.button !== 2 || pausedRef.current || summary) return;
+    if (pausedRef.current || summary) return;
+    if (e.button === 1) {
+      e.preventDefault();
+      const sim = simRef.current;
+      const cell = getCellFromPointer(e.clientX, e.clientY);
+      if (sim && cell) sim.triggerTetherAt(cell.r, cell.c);
+      return;
+    }
+    if (e.button !== 2) return;
     e.preventDefault();
     const sim = simRef.current;
     const canvas = canvasRef.current;
@@ -999,10 +1117,10 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         sim.aimDir === 'UP'
           ? [-1, 0]
           : sim.aimDir === 'LEFT'
-          ? [0, -1]
-          : sim.aimDir === 'RIGHT'
-          ? [0, 1]
-          : [1, 0];
+            ? [0, -1]
+            : sim.aimDir === 'RIGHT'
+              ? [0, 1]
+              : [1, 0];
       anchorR = Math.max(0, curRow + off[0]);
       anchorC = Math.max(0, Math.min(GRID_COLS - 1, curCol + off[1]));
     }
@@ -1025,6 +1143,15 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     if (!sim) return;
     const cell = getCellFromPointer(e.clientX, e.clientY);
     if (!cell) return;
+    if (e.shiftKey || grappleAimRef.current) {
+      sim.triggerTetherAt(cell.r, cell.c);
+      setGrappleAimActive(false);
+      return;
+    }
+    if (cell.r === Math.max(0, sim.gridRow) && cell.c === sim.gridCol && sim.getCell(cell.r, cell.c).state === 'EMPTY') {
+      sim.flipFacingInPlace();
+      return;
+    }
     sim.handleCellTap(cell.r, cell.c);
   };
 
@@ -1049,6 +1176,13 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     }
   };
 
+  const clearTouchLongPress = () => {
+    if (touchLongPressTimerRef.current !== null) {
+      window.clearTimeout(touchLongPressTimerRef.current);
+      touchLongPressTimerRef.current = null;
+    }
+  };
+
   const handleCanvasTouchStart = (e: React.TouchEvent<HTMLCanvasElement>) => {
     if (pausedRef.current || summary) return;
     const sim = simRef.current;
@@ -1060,7 +1194,11 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
     const hit = getCellFromPointer(touch.clientX, touch.clientY);
     const rect = canvas.getBoundingClientRect();
-    const screenSide: -1 | 1 = touch.clientX - rect.left < rect.width * 0.5 ? -1 : 1;
+    const playerPos = getPlayerScreenPos(rect, sim, visualSettingsRef.current.cameraAnchorY);
+    const screenSide: -1 | 1 = touch.clientX < playerPos.x ? -1 : 1;
+    const isOnCharacter =
+      Math.hypot(touch.clientX - playerPos.x, touch.clientY - playerPos.y) <= Math.max(26, playerPos.cellSize * 0.68);
+    clearTouchLongPress();
 
     if (hit && sim.getCell(hit.r, hit.c).state === 'IGNITING') {
       sim.triggerForceDetonate();
@@ -1074,6 +1212,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         anchorC: hit.c,
         cellSize: hit.cellSize,
         side: screenSide,
+        onCharacter: isOnCharacter,
         fired: true,
         airBrakeFired: false,
         dashFlicked: false,
@@ -1107,24 +1246,37 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         anchorC: hit.c,
         cellSize: hit.cellSize,
         side: screenSide,
+        onCharacter: isOnCharacter,
         fired: false,
         airBrakeFired: false,
         dashFlicked: false,
         downDrillAnchorY: touch.clientY,
         downDrillCount: 0,
       };
+      if (isOnCharacter) {
+        const tid = touch.identifier;
+        touchLongPressTimerRef.current = window.setTimeout(() => {
+          const cur = canvasTouchRef.current;
+          const liveSim = simRef.current;
+          if (!cur || cur.id !== tid || cur.fired || !liveSim || pausedRef.current || liveSim.finished) return;
+          cur.mode = 'TURN_AIM';
+          cur.fired = true;
+          rmbDragPreviewRef.current = null;
+        }, 190);
+      }
       return;
     }
 
-    // Free zone (or empty space): never move on single touch; rapid double-tap on left/right half triggers Dash
+    // Free zone: never move on single touch; rapid double-tap on left/right side of character triggers Dash
     const now = performance.now();
     if (
-      touchModeRef.current === 'GESTURES' &&
-      now - lastFreeTapRef.current.time < 320 &&
-      lastFreeTapRef.current.side === screenSide
+      !isOnCharacter &&
+      now - lastFreeTapRef.current.time < 360 &&
+      lastFreeTapRef.current.side === screenSide &&
+      Math.hypot(touch.clientX - lastFreeTapRef.current.x, touch.clientY - lastFreeTapRef.current.y) < 88
     ) {
       sim.triggerDirectionalDash(screenSide);
-      lastFreeTapRef.current = { time: 0, side: 1 };
+      lastFreeTapRef.current = { time: 0, side: 1, x: 0, y: 0 };
       canvasTouchRef.current = {
         id: touch.identifier,
         mode: 'DONE',
@@ -1133,8 +1285,9 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         startTime: now,
         anchorR: hit?.r ?? Math.max(0, sim.gridRow + 1),
         anchorC: hit?.c ?? sim.gridCol,
-        cellSize: hit?.cellSize ?? (24 / 256) * rect.width * sim.camZoom,
+        cellSize: hit?.cellSize ?? playerPos.cellSize,
         side: screenSide,
+        onCharacter: false,
         fired: true,
         airBrakeFired: false,
         dashFlicked: true,
@@ -1152,14 +1305,26 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       startTime: now,
       anchorR: hit?.r ?? Math.max(0, sim.gridRow + 1),
       anchorC: hit?.c ?? sim.gridCol,
-      cellSize: hit?.cellSize ?? (24 / 256) * rect.width * sim.camZoom,
+      cellSize: hit?.cellSize ?? playerPos.cellSize,
       side: screenSide,
+      onCharacter: isOnCharacter,
       fired: false,
       airBrakeFired: false,
       dashFlicked: false,
       downDrillAnchorY: touch.clientY,
       downDrillCount: 0,
     };
+    if (isOnCharacter) {
+      const tid = touch.identifier;
+      touchLongPressTimerRef.current = window.setTimeout(() => {
+        const cur = canvasTouchRef.current;
+        const liveSim = simRef.current;
+        if (!cur || cur.id !== tid || cur.fired || !liveSim || pausedRef.current || liveSim.finished) return;
+        cur.mode = 'TURN_AIM';
+        cur.fired = true;
+        rmbDragPreviewRef.current = null;
+      }, 190);
+    }
   };
 
   const handleCanvasTouchMove = (e: React.TouchEvent<HTMLCanvasElement>) => {
@@ -1173,8 +1338,52 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     const dx = touch.clientX - g.startX;
     const dy = touch.clientY - g.startY;
     const dist = Math.hypot(dx, dy);
+    if (dist >= 10) clearTouchLongPress();
     const swipeDownEnabled = visualSettingsRef.current.swipeDownDrill !== false;
     const drillStepPx = Math.max(26, Math.round(g.cellSize * 0.72));
+
+    if (g.mode === 'TURN_AIM') {
+      touchInputRef.current.left = false;
+      touchInputRef.current.right = false;
+      touchInputRef.current.up = false;
+      touchInputRef.current.slam = false;
+      if (dist >= 12) {
+        if (Math.abs(dx) >= Math.abs(dy)) {
+          const dir: -1 | 1 = dx > 0 ? 1 : -1;
+          const aimKey = dir < 0 ? 'LEFT' : 'RIGHT';
+          if (g.lastTurnAim !== aimKey) {
+            sim.turnInPlace(dir, aimKey);
+            g.lastTurnAim = aimKey;
+          }
+        } else {
+          const aimKey = dy < 0 ? 'UP' : 'DOWN';
+          if (g.lastTurnAim !== aimKey) {
+            sim.aimDir = aimKey;
+            sim.turnFeedbackTimer = 16;
+            soundEngine.playUiClick();
+            g.lastTurnAim = aimKey;
+          }
+        }
+      }
+      return;
+    }
+
+    if (g.mode === 'WALL_CLIMB') {
+      touchInputRef.current.up = true;
+      touchInputRef.current.left = false;
+      touchInputRef.current.right = false;
+      touchInputRef.current.slam = false;
+      return;
+    }
+
+    if (g.mode === 'WALK_HOLD') {
+      const holdDir: -1 | 1 = dx >= 0 ? 1 : -1;
+      touchInputRef.current.left = holdDir === -1;
+      touchInputRef.current.right = holdDir === 1;
+      touchInputRef.current.up = dy <= -Math.max(24, g.cellSize * 0.6);
+      touchInputRef.current.slam = false;
+      return;
+    }
 
     if (g.mode === 'DOWN_DRILL') {
       touchInputRef.current.left = false;
@@ -1215,7 +1424,20 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         g.downDrillCount = 1;
       }
     } else if (g.mode === 'FREE') {
-      if (sim.playerState === 'falling') {
+      const sideSwipePx = Math.max(24, Math.round(g.cellSize * 0.52));
+      if (touchModeRef.current === 'GESTURES' && !g.dashFlicked && sim.playerState !== 'falling' && Math.abs(dx) >= sideSwipePx && Math.abs(dx) > Math.abs(dy) * 1.3) {
+        const moveDir: -1 | 1 = dx > 0 ? 1 : -1;
+        g.mode = 'WALK_HOLD';
+        g.fired = true;
+        sim.triggerStepMove(moveDir, true);
+        touchInputRef.current.left = moveDir === -1;
+        touchInputRef.current.right = moveDir === 1;
+        return;
+      } else if (sim.playerState === 'falling') {
+        if (Math.abs(dx) >= 20 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+          touchInputRef.current.left = dx < 0;
+          touchInputRef.current.right = dx > 0;
+        }
         if (dy >= 24 && dy > Math.abs(dx) * 1.25) touchInputRef.current.slam = true;
         if (dy <= -28 && Math.abs(dy) > Math.abs(dx) * 1.25 && !g.airBrakeFired) {
           edgeQueue.current.dash = true;
@@ -1241,6 +1463,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     const touch = findChangedTouchById(e.changedTouches, g.id);
     if (!touch) return;
     e.preventDefault();
+    clearTouchLongPress();
     lastTouchEndMsRef.current = performance.now();
 
     const sim = simRef.current;
@@ -1248,27 +1471,25 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     const dy = touch.clientY - g.startY;
     const dist = Math.hypot(dx, dy);
 
-    if (g.mode === 'BLOCK' && !g.fired && sim && !pausedRef.current && !sim.finished) {
+    if (g.mode === 'TURN_AIM' && sim && !pausedRef.current && !sim.finished) {
+      if (dist < 12 && !g.lastTurnAim) {
+        sim.flipFacingInPlace();
+      }
+      lastFreeTapRef.current = { time: 0, side: 1, x: 0, y: 0 };
+    } else if (g.mode === 'BLOCK' && !g.fired && sim && !pausedRef.current && !sim.finished) {
       if (dist >= 12) {
         const { dirX, dirY } = computeRmbDragDirection(sim, g.anchorR, g.anchorC, dx, dy, g.cellSize);
         sim.tryDirectionalSwapAtCell(g.anchorR, g.anchorC, dirX, dirY);
       } else {
         sim.handleCellTap(g.anchorR, g.anchorC);
       }
-    } else if (
-      g.mode === 'FREE' &&
-      touchModeRef.current === 'GESTURES' &&
-      !g.dashFlicked &&
-      sim &&
-      !pausedRef.current &&
-      !sim.finished
-    ) {
+    } else if (g.mode === 'FREE' && !g.dashFlicked && sim && !pausedRef.current && !sim.finished) {
       const swipeStepPx = Math.max(22, Math.round(g.cellSize * 0.45));
-      if (Math.abs(dx) >= swipeStepPx && Math.abs(dx) > Math.abs(dy) * 1.1) {
+      if (touchModeRef.current === 'GESTURES' && Math.abs(dx) >= swipeStepPx && Math.abs(dx) > Math.abs(dy) * 1.1) {
         const moveDir: -1 | 1 = dx > 0 ? 1 : -1;
         sim.triggerStepMove(moveDir, true);
-        lastFreeTapRef.current = { time: 0, side: 1 };
-      } else if (dy <= -swipeStepPx && Math.abs(dy) > Math.abs(dx) * 1.25 && !g.airBrakeFired) {
+        lastFreeTapRef.current = { time: 0, side: 1, x: 0, y: 0 };
+      } else if (touchModeRef.current === 'GESTURES' && dy <= -swipeStepPx && Math.abs(dy) > Math.abs(dx) * 1.25 && !g.airBrakeFired) {
         if (sim.overheadDangerDist <= 4.5 || sim.coyoteCrushTimer > 0) {
           sim.triggerOverheadCounter();
         } else if (sim.playerState !== 'falling') {
@@ -1276,11 +1497,18 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             sim.triggerStepMove(sim.facing, true);
           } else {
             sim.aimDir = 'UP';
+            sim.turnFeedbackTimer = 14;
           }
         }
-        lastFreeTapRef.current = { time: 0, side: 1 };
+        lastFreeTapRef.current = { time: 0, side: 1, x: 0, y: 0 };
       } else if (dist < 16 && performance.now() - g.startTime < 280) {
-        lastFreeTapRef.current = { time: performance.now(), side: g.side };
+        if (g.onCharacter) {
+          sim.flipFacingInPlace();
+          lastFreeTapRef.current = { time: 0, side: 1, x: 0, y: 0 };
+        } else {
+          sim.turnInPlace(g.side);
+          lastFreeTapRef.current = { time: performance.now(), side: g.side, x: touch.clientX, y: touch.clientY };
+        }
       }
     }
 
@@ -1349,14 +1577,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   };
 
   const chassisDef = CHASSIS_LIST.find((c) => c.id === chassis) || CHASSIS_LIST[0];
-  const rigUpgrades = archive.rigUpgrades || {
-    drillTier: 0,
-    thrusterTier: 0,
-    tankTier: 0,
-    armorTier: 0,
-    capacitorTier: 0,
-    magnetTier: 0,
-  };
+  const activeOp = getOperatorProfile(archive, chassis);
+  const rigUpgrades = activeOp.rigUpgrades;
   const earnedMaterialsList = MATERIALS.filter((m) => (hud.materialsEarned[m.id] || 0) > 0);
   const trialDef = trialId ? TRIAL_DEFS.find((t) => t.id === trialId) : null;
 
@@ -1366,12 +1588,12 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     activeMult >= 8
       ? '#F43F5E'
       : activeMult >= 5
-      ? '#FB923C'
-      : activeMult >= 3
-      ? '#FACC15'
-      : activeMult >= 2
-      ? '#38BDF8'
-      : '#71717A';
+        ? '#FB923C'
+        : activeMult >= 3
+          ? '#FACC15'
+          : activeMult >= 2
+            ? '#38BDF8'
+            : '#71717A';
   const comboGlowPx = activeMult === 1 ? 0 : Math.min(28, 8 + (activeMult - 1) * 2.5);
   const tierStepsFilled = activeMult >= 12 ? 2 : hud.comboCount > 0 ? (hud.comboCount % 2 === 0 ? 2 : 1) : 0;
 
@@ -1486,12 +1708,12 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                     ? `Prueba: ${trialDef.goalDepth}m`
                     : 'Prueba Élite'
                   : mode === 'SPRINT_500'
-                  ? 'Meta Sprint: 0500m'
-                  : mode === 'ENDLESS'
-                  ? 'Abismo Infinito'
-                  : hud.depth >= 2500 || hud.inStratum6
-                  ? 'Sector Final: 3500m'
-                  : 'Campaña: 3500m'}
+                    ? 'Meta Sprint: 0500m'
+                    : mode === 'ENDLESS'
+                      ? 'Abismo Infinito'
+                      : hud.depth >= 2500 || hud.inStratum6
+                        ? 'Sector Final: 3500m'
+                        : 'Campaña: 3500m'}
               </div>
             </div>
 
@@ -1502,30 +1724,28 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                 <div className="flex items-baseline justify-between mb-1">
                   <span className="font-pixel text-[10px] text-[#8E92A4]">OXÍGENO</span>
                   <span
-                    className={`font-mono text-xs font-bold tabular-nums ${
-                      isOverdriveActive
-                        ? 'text-[#FACC15]'
-                        : hud.inLastBreath
+                    className={`font-mono text-xs font-bold tabular-nums ${isOverdriveActive
+                      ? 'text-[#FACC15]'
+                      : hud.inLastBreath
                         ? 'text-[#E11D48]'
                         : hud.oxygen <= 25
-                        ? 'text-[#F05D4E]'
-                        : 'text-[#38BDF8]'
-                    }`}
+                          ? 'text-[#F05D4E]'
+                          : 'text-[#38BDF8]'
+                      }`}
                   >
                     {isOverdriveActive
                       ? 'PAUSADO'
                       : hud.inLastBreath
-                      ? 'ÚLTIMO ALIENTO'
-                      : hud.inStratum6
-                      ? 'TECHO VIVO'
-                      : `${hud.oxygen}%`}
+                        ? 'ÚLTIMO ALIENTO'
+                        : hud.inStratum6
+                          ? 'TECHO VIVO'
+                          : `${hud.oxygen}%`}
                   </span>
                 </div>
                 <div className="w-full h-3 bg-[#0B0C10] border border-[#2B2D38] p-0.5">
                   <div
-                    className={`h-full pixel-bar-seg transition-all duration-100 ${
-                      isOverdriveActive ? 'bg-[#FACC15]' : hud.oxygen <= 25 ? 'bg-[#E11D48]' : 'bg-[#38BDF8]'
-                    }`}
+                    className={`h-full pixel-bar-seg transition-all duration-100 ${isOverdriveActive ? 'bg-[#FACC15]' : hud.oxygen <= 25 ? 'bg-[#E11D48]' : 'bg-[#38BDF8]'
+                      }`}
                     style={{ width: `${Math.min(100, (hud.oxygen / Math.max(1, hud.maxOxygen)) * 100)}%` }}
                   />
                 </div>
@@ -1536,26 +1756,23 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                 <div className="flex items-baseline justify-between mb-1">
                   <span className="font-pixel text-[10px] text-[#8E92A4]">OVERDRIVE</span>
                   <span
-                    className={`font-pixel text-[10px] tabular-nums ${
-                      isOverdriveActive
-                        ? 'text-[#FFFFFF] animate-pulse'
-                        : isOverdriveReady
+                    className={`font-pixel text-[10px] tabular-nums ${isOverdriveActive
+                      ? 'text-[#FFFFFF] animate-pulse'
+                      : isOverdriveReady
                         ? 'text-[#FACC15] animate-pulse'
                         : 'text-[#A1A1AA]'
-                    }`}
+                      }`}
                   >
                     {isOverdriveActive ? 'ACTIVO!' : isOverdriveReady ? 'PULSA [X]' : `${overdrivePct}%`}
                   </span>
                 </div>
                 <div
-                  className={`w-full h-3 bg-[#0B0C10] border p-0.5 ${
-                    isOverdriveActive || isOverdriveReady ? 'border-[#FACC15]' : 'border-[#2B2D38]'
-                  }`}
+                  className={`w-full h-3 bg-[#0B0C10] border p-0.5 ${isOverdriveActive || isOverdriveReady ? 'border-[#FACC15]' : 'border-[#2B2D38]'
+                    }`}
                 >
                   <div
-                    className={`h-full pixel-bar-seg transition-all duration-100 ${
-                      isOverdriveActive ? 'bg-[#FFFFFF]' : isOverdriveReady ? 'bg-[#FACC15]' : 'bg-[#F97316]'
-                    }`}
+                    className={`h-full pixel-bar-seg transition-all duration-100 ${isOverdriveActive ? 'bg-[#FFFFFF]' : isOverdriveReady ? 'bg-[#FACC15]' : 'bg-[#F97316]'
+                      }`}
                     style={{ width: `${overdrivePct}%` }}
                   />
                 </div>
@@ -1571,9 +1788,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                 </div>
                 <div className="w-full h-2 bg-[#0B0C10] border border-[#2B2D38]">
                   <div
-                    className={`h-full transition-all duration-75 ${
-                      hud.dashReadyRatio >= 1 ? 'bg-[#A3E635]' : 'bg-[#38BDF8]'
-                    }`}
+                    className={`h-full transition-all duration-75 ${hud.dashReadyRatio >= 1 ? 'bg-[#A3E635]' : 'bg-[#38BDF8]'
+                      }`}
                     style={{ width: `${Math.round(hud.dashReadyRatio * 100)}%` }}
                   />
                 </div>
@@ -1745,11 +1961,10 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                       disabled={!g}
                       title={g ? `${g.name}: ${g.desc}` : `Ranura ${slot + 1} vacía`}
                       onClick={() => simRef.current?.useBeltGadget(slot)}
-                      className={`p-1.5 border text-left transition-all flex flex-col justify-between min-h-[46px] ${
-                        g
-                          ? 'bg-[#121622] hover:brightness-125 cursor-pointer'
-                          : 'border-[#232530] bg-[#0B0C10] opacity-55 cursor-default'
-                      }`}
+                      className={`p-1.5 border text-left transition-all flex flex-col justify-between min-h-[46px] ${g
+                        ? 'bg-[#121622] hover:brightness-125 cursor-pointer'
+                        : 'border-[#232530] bg-[#0B0C10] opacity-55 cursor-default'
+                        }`}
                       style={{ borderColor: g ? g.color : '#232530' }}
                     >
                       <div className="flex items-center justify-between text-[10px] font-mono">
@@ -1769,11 +1984,11 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           <div className="pixel-panel p-3.5 text-xs text-[#A1A1AA] space-y-2">
             <div className="flex items-center justify-between">
               <span className="font-display text-base font-bold text-white">{chassisDef.name}</span>
-              <span className="font-pixel text-[10px] text-[#FACC15] tabular-nums">NIV.{archive.rigLevel || 1}</span>
+              <span className="font-pixel text-[10px] text-[#FACC15] tabular-nums">NIV.{activeOp.level || 1}</span>
             </div>
             <div className="font-mono text-[10px] text-[#71717A] tabular-nums">
               B{rigUpgrades.drillTier} · I{rigUpgrades.thrusterTier} · O{rigUpgrades.tankTier} · BL{rigUpgrades.armorTier} · C
-              {rigUpgrades.capacitorTier} · M{rigUpgrades.magnetTier}
+              {rigUpgrades.capacitorTier} · M{rigUpgrades.magnetTier} · T{rigUpgrades.tetherTier || 0}
               {hud.shields > 0 ? ` · ⛨${hud.shields}` : ''}
             </div>
             {hud.equippedRelics.length > 0 && (
@@ -1831,7 +2046,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
           <div
             ref={canvasFrameRef}
-            className="relative w-full h-full max-w-[520px] border-2 border-[#2B2D38] bg-[#0B0C10] overflow-hidden shadow-[0_6px_0_#06070B] will-change-transform"
+            className="relative w-full h-full max-w-[520px] border-2 border-[#2B2D38] bg-[#0B0C10] overflow-hidden shadow-[0_6px_0_#06070B]"
           >
             <canvas
               ref={canvasRef}
@@ -1846,11 +2061,11 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
               onTouchMove={handleCanvasTouchMove}
               onTouchEnd={handleCanvasTouchEnd}
               onTouchCancel={handleCanvasTouchEnd}
-              className="w-full h-full block cursor-crosshair pixel-canvas touch-game-surface"
+              className="absolute inset-0 w-full h-full block cursor-crosshair pixel-canvas touch-game-surface"
             />
 
             {/* Top-Right Non-Blocking Detonate Pill on Mobile Viewport */}
-            {!paused && !summary && !hud.pendingStory && hud.hasIgniting && (
+            {!paused && !summary && !hud.pendingStory && !hud.pendingElevator && !hud.pendingCinematic && hud.hasIgniting && (
               <div className="lg:hidden absolute top-2 right-2 z-20 pointer-events-auto">
                 <button
                   type="button"
@@ -1865,6 +2080,29 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                 </button>
               </div>
             )}
+
+            {/* Non-Blocking Nearby Elevator Signal Radar Pill */}
+            {!paused && !summary && !hud.pendingStory && !hud.pendingElevator && !hud.pendingCinematic && hud.nearbyElevatorHint && (() => {
+              const eh = hud.nearbyElevatorHint;
+              const sideTxt = eh.side === 'LEFT' ? '◀ OESTE' : eh.side === 'RIGHT' ? 'ESTE ▶' : '▼ CENTRO';
+              const distTxt = eh.distanceMeters === 0 ? 'AQUÍ' : eh.distanceMeters > 0 ? `-${eh.distanceMeters}m` : `+${Math.abs(eh.distanceMeters)}m`;
+              return (
+                <div className="absolute top-2.5 left-1/2 -translate-x-1/2 z-15 pointer-events-none select-none max-w-[92%]">
+                  <div
+                    className={`px-3 py-1 border-2 font-pixel text-[9px] flex items-center gap-2 shadow-md ${eh.built
+                      ? 'border-[#A3E635] bg-[#101C12]/95 text-[#BEF264]'
+                      : eh.hidden
+                        ? 'border-[#FACC15] bg-[#1D180B]/95 text-[#FEF08A] animate-pulse'
+                        : 'border-[#38BDF8] bg-[#0B1726]/95 text-[#BAE6FD]'
+                      }`}
+                  >
+                    <span>{eh.built ? '▣ ASCENSOR ACTIVO' : eh.hidden ? '◈ SEÑAL OCULTA' : '▣ ESTACIÓN ASCENSOR'}</span>
+                    <span className="text-white tabular-nums">{eh.depth}m ({distTxt})</span>
+                    <span className="text-[#FACC15]">{sideTxt}</span>
+                  </div>
+                </div>
+              );
+            })()}
 
             {/* Unobtrusive 3-Step Guided Tutorial Directive Banner */}
             {hud.tutorialStep > 0 && !paused && !summary && (
@@ -2048,8 +2286,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                     const archCol = opt.isOvercharge
                       ? '#E11D48'
                       : mod
-                      ? ARCHETYPE_COLORS[mod.archetype]
-                      : '#38BDF8';
+                        ? ARCHETYPE_COLORS[mod.archetype]
+                        : '#38BDF8';
                     const synCount = mod ? archCounts[mod.archetype] || 0 : 0;
                     return (
                       <div
@@ -2146,12 +2384,108 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
               </div>
             )}
 
+            {/* In-Situ Elevator Construction Modal */}
+            {hud.pendingElevator && !paused && !summary && !hud.pendingStory && !hud.pendingCinematic && (() => {
+              const pe = hud.pendingElevator;
+              const isoOk = hud.combinedIsotopesPool >= pe.isoCost;
+              const matEntries = Object.entries(pe.matCost) as [MaterialId, number][];
+              const matsOk = matEntries.every(([k, need]) => (hud.combinedMaterialsPool[k] || 0) >= (need || 0));
+              const canBuild = isoOk && matsOk;
+              return (
+                <div className="absolute inset-0 z-45 bg-[#090B10]/90 flex items-center justify-center p-4 overflow-y-auto">
+                  <div className="pixel-panel max-w-md w-full p-5 bg-[#101420] border-[#38BDF8] space-y-4">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <div className="font-pixel text-[9px] text-[#38BDF8]">
+                          {pe.isCorporateFunded ? 'KIT INICIAL DE DIRECCIÓN · PUNTO DE CONTROL' : pe.hidden ? 'CÁMARA OCULTA EXCAVADA' : 'NODO DE ASCENSOR SÍSMICO'}
+                        </div>
+                        <h3 className="font-display text-2xl font-bold text-white mt-0.5">
+                          {pe.name} · {pe.depth}m
+                        </h3>
+                        <div className="text-xs text-[#94A3B8]">{pe.zone}</div>
+                      </div>
+                      <span className="pixel-badge border-[#FACC15] text-[#FACC15] shrink-0">GUARDADO 100%</span>
+                    </div>
+
+                    <p className="text-xs text-[#D4D4D8] leading-relaxed border-y border-[#232638] py-2.5">
+                      {pe.loreNote}
+                    </p>
+
+                    <div className="space-y-2 bg-[#0B0D14] border border-[#232638] p-3">
+                      <div className="font-pixel text-[9px] text-[#8E92A4]">COSTE DE ENSAMBLAJE IN SITU (EXPEDICIÓN + ARCHIVO)</div>
+                      <div className="flex flex-wrap items-center gap-3 font-mono text-xs pt-1">
+                        {pe.isoCost > 0 && (
+                          <span className={`px-2 py-1 border ${isoOk ? 'border-[#A3E635]/60 text-[#A3E635]' : 'border-[#F43F5E] text-[#FDA4AF]'}`}>
+                            ◆ {pe.isoCost} ISO <span className="text-[#71717A]">(Tienes {hud.combinedIsotopesPool})</span>
+                          </span>
+                        )}
+                        {matEntries.map(([mId, need]) => {
+                          const matDef = MATERIALS.find((m) => m.id === mId);
+                          const have = hud.combinedMaterialsPool[mId] || 0;
+                          const ok = have >= need;
+                          return (
+                            <span
+                              key={mId}
+                              className={`inline-flex items-center gap-1.5 px-2 py-1 border ${ok ? 'border-[#A3E635]/60 text-white' : 'border-[#F43F5E] text-[#FDA4AF]'
+                                }`}
+                            >
+                              <MaterialMiniIcon matId={mId} size={14} />
+                              <span>{matDef?.name || mId}: {have}/{need}</span>
+                            </span>
+                          );
+                        })}
+                      </div>
+                      {!canBuild && (
+                        <div className="text-[11px] text-[#FDA4AF] font-mono pt-1">
+                          Reservas insuficientes: recolecta minerales en los alrededores antes de sellar el ascensor.
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex flex-col sm:flex-row gap-2.5">
+                      <button
+                        type="button"
+                        disabled={!canBuild}
+                        onClick={() => simRef.current?.resolveElevatorPrompt(true)}
+                        className={`flex-1 py-2.5 px-4 font-pixel text-xs font-bold ${canBuild
+                          ? 'pixel-btn-primary text-white cursor-pointer'
+                          : 'pixel-btn opacity-45 text-[#71717A] cursor-not-allowed'
+                          }`}
+                      >
+                        Ensamblar Ascensor (+35% O₂)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => simRef.current?.resolveElevatorPrompt(false)}
+                        className="pixel-btn py-2.5 px-4 font-pixel text-[10px] text-[#A1A1AA] hover:text-white cursor-pointer"
+                      >
+                        Seguir descendiendo
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* In-Run Pixel-Art Story / Milestone Cinematic Overlay */}
+            {hud.pendingCinematic && !paused && !summary && (
+              <InRunCinematicOverlay
+                event={hud.pendingCinematic}
+                onDismiss={() => {
+                  const seenId = simRef.current?.dismissCinematic();
+                  if (seenId) onCinematicSeen?.(seenId);
+                  syncNarrativeHud();
+                }}
+              />
+            )}
+
             {/* Interactive Pixel-Art Story Dialogue Modal */}
             {hud.pendingStory && !paused && !summary && (() => {
               const st = hud.pendingStory;
               const profile = SPEAKER_PROFILES[st.speaker] || SPEAKER_PROFILES.VANCE;
               const totalLen = st.lines.join('\n').length;
               const isTyping = storyRevealChars < totalLen;
+              const hasChoices = Boolean(st.choices && st.choices.length > 0);
               let rem = storyRevealChars;
               const revealedLines = st.lines.map((line) => {
                 if (rem <= 0) return '';
@@ -2159,14 +2493,18 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                 rem -= s.length + 1;
                 return s;
               });
+              const handleQuickAdvance = () => {
+                if (isTyping) {
+                  completeStoryText(totalLen);
+                } else if (!hasChoices) {
+                  simRef.current?.dismissStoryImmediately();
+                  syncNarrativeHud();
+                }
+              };
               return (
                 <div
-                  className="absolute inset-0 bg-[#0B0C10]/75 story-scanlines z-20 overflow-y-auto"
-                  onClick={() => {
-                    if (isTyping) {
-                      completeStoryText(totalLen);
-                    }
-                  }}
+                  className="absolute inset-0 bg-[#0B0C10]/80 story-scanlines z-20 overflow-y-auto"
+                  onClick={handleQuickAdvance}
                 >
                   <div className="min-h-full flex items-end sm:items-center justify-center p-3 sm:p-5">
                     <div
@@ -2177,11 +2515,16 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                       }}
                       onClick={(e) => {
                         e.stopPropagation();
-                        if (isTyping) {
-                          completeStoryText(totalLen);
-                        }
+                        handleQuickAdvance();
                       }}
                     >
+                      <StorySceneCanvas
+                        speaker={st.speaker}
+                        chapter={st.chapter}
+                        storyId={st.id}
+                        accentColor={profile.color}
+                      />
+
                       <div className="flex items-start gap-3.5">
                         <PortraitCanvas speaker={st.speaker} frame={portraitFrame} size={64} />
                         <div className="min-w-0 flex-1">
@@ -2196,13 +2539,14 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   completeStoryText(totalLen);
-                                  if (!(st.choices && st.choices.length > 0)) {
-                                    simRef.current?.resolvePendingStory();
+                                  if (!hasChoices) {
+                                    simRef.current?.dismissStoryImmediately();
+                                    syncNarrativeHud();
                                   }
                                 }}
                                 className="pixel-btn px-2 py-0.5 font-pixel text-[8px] text-[#D4D4D8] hover:text-white cursor-pointer"
                               >
-                                {st.choices && st.choices.length > 0 ? 'VER TODO ⏭' : 'OMITIR ⏭'}
+                                {hasChoices ? 'VER TODO ⏭' : 'SALTAR ⏭'}
                               </button>
                             </div>
                           </div>
@@ -2211,7 +2555,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                         </div>
                       </div>
 
-                      <div className="space-y-2 border-y-2 border-[#232530] py-3 text-xs sm:text-sm text-[#E4E4E7] leading-relaxed min-h-[72px]">
+                      <div className="space-y-2 border-y-2 border-[#232530] py-3 text-xs sm:text-sm text-[#E4E4E7] leading-relaxed min-h-[64px]">
                         {revealedLines.map((ln, idx) =>
                           ln ? (
                             <p key={idx}>
@@ -2231,9 +2575,11 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                             {st.choices.map((ch, idx) => (
                               <button
                                 key={ch.id}
-                                onClick={() => {
+                                onClick={(e) => {
+                                  e.stopPropagation();
                                   completeStoryText(totalLen);
                                   simRef.current?.resolvePendingStory(ch.id);
+                                  syncNarrativeHud();
                                 }}
                                 className="w-full p-2.5 text-left border-2 border-[#2B2D38] bg-[#161822] hover:border-[#FACC15] hover:bg-[#1E1A12] transition-all cursor-pointer space-y-0.5"
                               >
@@ -2253,7 +2599,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                       ) : (
                         <div className="flex items-center justify-between gap-3 pt-1">
                           <span className="font-mono text-[10px] text-[#71717A]">
-                            {isTyping ? 'Clic para completar texto' : 'Transmisión recibida'}
+                            {isTyping ? 'Clic/Espacio para acelerar' : 'ESC/Tab/Clic para cerrar'}
                           </span>
                           <button
                             onClick={(e) => {
@@ -2261,7 +2607,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                               if (isTyping) {
                                 completeStoryText(totalLen);
                               } else {
-                                simRef.current?.resolvePendingStory();
+                                simRef.current?.dismissStoryImmediately();
+                                syncNarrativeHud();
                               }
                             }}
                             className="pixel-btn-primary px-4 py-1.5 font-pixel text-[10px] font-bold text-white cursor-pointer"
@@ -2281,243 +2628,270 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
               <div className="absolute inset-0 bg-[#0E0F14]/92 z-30 overflow-y-auto">
                 <div className="min-h-full flex items-center justify-center p-4 sm:p-6">
                   <div className="pixel-panel max-w-sm mx-auto w-full p-6 space-y-5">
-                  <div>
-                    <div className="font-pixel text-[10px] text-[#FACC15] tabular-nums">
-                      {String(hud.depth).padStart(4, '0')}m · {hud.stratumName}
-                    </div>
-                    <h2 className="font-display text-4xl font-bold text-white mt-1">Descenso en pausa</h2>
-                  </div>
-
-                  {/* Quick Audio & Visual Settings inside Pause */}
-                  <div className="border-t-2 border-[#232530] pt-3 space-y-2.5">
-                    <div className="font-pixel text-[10px] text-[#8E92A4]">AJUSTES DE AUDIO Y VISUALES</div>
-                    {onUpdateVisualSettings && (
-                      <div className="space-y-2 text-[11px] font-mono">
-                        <div className="flex items-center justify-between gap-3">
-                          <span className="text-[#A1A1AA] w-16 shrink-0">Música</span>
-                          <input
-                            type="range"
-                            min={0}
-                            max={100}
-                            value={Math.round((visualSettings.musicVolume ?? 0.78) * 100)}
-                            onChange={(e) =>
-                              onUpdateVisualSettings({
-                                ...visualSettings,
-                                musicVolume: Number(e.target.value) / 100,
-                              })
-                            }
-                            className="flex-1 accent-[#FACC15] cursor-pointer"
-                          />
-                          <span className="text-white w-9 text-right tabular-nums">
-                            {Math.round((visualSettings.musicVolume ?? 0.78) * 100)}%
-                          </span>
-                        </div>
-                        <div className="flex items-center justify-between gap-3">
-                          <span className="text-[#A1A1AA] w-16 shrink-0">Efectos</span>
-                          <input
-                            type="range"
-                            min={0}
-                            max={100}
-                            value={Math.round((visualSettings.sfxVolume ?? 0.9) * 100)}
-                            onChange={(e) =>
-                              onUpdateVisualSettings({
-                                ...visualSettings,
-                                sfxVolume: Number(e.target.value) / 100,
-                              })
-                            }
-                            className="flex-1 accent-[#38BDF8] cursor-pointer"
-                          />
-                          <span className="text-white w-9 text-right tabular-nums">
-                            {Math.round((visualSettings.sfxVolume ?? 0.9) * 100)}%
-                          </span>
-                        </div>
+                    <div>
+                      <div className="font-pixel text-[10px] text-[#FACC15] tabular-nums">
+                        {String(hud.depth).padStart(4, '0')}m · {hud.stratumName}
                       </div>
-                    )}
-                    <div className="grid grid-cols-3 gap-2">
-                      <button
-                        onClick={onCycleCrtMode}
-                        className="pixel-btn py-1.5 px-2 text-[10px] font-pixel text-white cursor-pointer"
-                      >
-                        CRT: {crtLabels[visualSettings.crtMode]}
-                      </button>
-                      <button
-                        onClick={() => {
-                          if (!onUpdateVisualSettings) return;
-                          const nextGlow = !visualSettings.pixelGlow;
-                          onUpdateVisualSettings({ ...visualSettings, pixelGlow: nextGlow });
-                        }}
-                        className="pixel-btn py-1.5 px-2 text-[10px] font-pixel text-white cursor-pointer"
-                      >
-                        LUZ: {visualSettings.pixelGlow ? 'ON' : 'OFF'}
-                      </button>
-                      <button
-                        onClick={() => {
-                          if (!onUpdateVisualSettings) return;
-                          const nextShake = visualSettings.screenShake > 0 ? 0 : 1;
-                          onUpdateVisualSettings({ ...visualSettings, screenShake: nextShake });
-                        }}
-                        className="pixel-btn py-1.5 px-2 text-[10px] font-pixel text-white cursor-pointer"
-                      >
-                        SHAKE: {visualSettings.screenShake > 0 ? 'ON' : 'OFF'}
-                      </button>
+                      <h2 className="font-display text-4xl font-bold text-white mt-1">Descenso en pausa</h2>
                     </div>
-                    {onUpdateVisualSettings && (
-                      <div className="space-y-1.5 pt-1">
-                        <div className="flex items-center justify-between text-[10px] font-mono text-[#8E92A4]">
-                          <span className="flex items-center gap-1">
-                            <Smartphone className="w-3 h-3 text-[#38BDF8]" />
-                            Modo Táctil Móvil
-                          </span>
-                          <div className="grid grid-cols-2 gap-1">
-                            {(
-                              [
-                                ['GESTURES', 'Gestual'],
-                                ['HYBRID', 'Híbrido'],
-                              ] as [TouchControlMode, string][]
-                            ).map(([tm, label]) => (
-                              <button
-                                key={tm}
-                                type="button"
-                                onClick={() => {
-                                  soundEngine.playUiClick();
-                                  onUpdateVisualSettings({ ...visualSettings, touchControlMode: tm });
-                                }}
-                                className={`px-2 py-1 border text-[9px] font-pixel cursor-pointer ${
-                                  touchMode === tm
-                                    ? 'border-[#38BDF8] bg-[#0F1B26] text-[#38BDF8]'
-                                    : 'border-[#2B2D38] bg-[#14151C] text-[#A1A1AA]'
-                                }`}
-                              >
-                                {label}
-                              </button>
-                            ))}
+
+                    {/* Quick Audio & Visual Settings inside Pause */}
+                    <div className="border-t-2 border-[#232530] pt-3 space-y-2.5">
+                      <div className="font-pixel text-[10px] text-[#8E92A4]">AJUSTES DE AUDIO Y VISUALES</div>
+                      {onUpdateVisualSettings && (
+                        <div className="space-y-2 text-[11px] font-mono">
+                          <div className="flex items-center justify-between gap-3">
+                            <span className="text-[#A1A1AA] w-16 shrink-0">Música</span>
+                            <input
+                              type="range"
+                              min={0}
+                              max={100}
+                              value={Math.round((visualSettings.musicVolume ?? 0.78) * 100)}
+                              onChange={(e) =>
+                                onUpdateVisualSettings({
+                                  ...visualSettings,
+                                  musicVolume: Number(e.target.value) / 100,
+                                })
+                              }
+                              className="flex-1 accent-[#FACC15] cursor-pointer"
+                            />
+                            <span className="text-white w-9 text-right tabular-nums">
+                              {Math.round((visualSettings.musicVolume ?? 0.78) * 100)}%
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between gap-3">
+                            <span className="text-[#A1A1AA] w-16 shrink-0">Efectos</span>
+                            <input
+                              type="range"
+                              min={0}
+                              max={100}
+                              value={Math.round((visualSettings.sfxVolume ?? 0.9) * 100)}
+                              onChange={(e) =>
+                                onUpdateVisualSettings({
+                                  ...visualSettings,
+                                  sfxVolume: Number(e.target.value) / 100,
+                                })
+                              }
+                              className="flex-1 accent-[#38BDF8] cursor-pointer"
+                            />
+                            <span className="text-white w-9 text-right tabular-nums">
+                              {Math.round((visualSettings.sfxVolume ?? 0.9) * 100)}%
+                            </span>
                           </div>
                         </div>
+                      )}
+                      <div className="grid grid-cols-3 gap-2">
+                        <button
+                          onClick={onCycleCrtMode}
+                          className="pixel-btn py-1.5 px-2 text-[10px] font-pixel text-white cursor-pointer"
+                        >
+                          CRT: {crtLabels[visualSettings.crtMode]}
+                        </button>
+                        <button
+                          onClick={() => {
+                            if (!onUpdateVisualSettings) return;
+                            const nextGlow = !visualSettings.pixelGlow;
+                            onUpdateVisualSettings({ ...visualSettings, pixelGlow: nextGlow });
+                          }}
+                          className="pixel-btn py-1.5 px-2 text-[10px] font-pixel text-white cursor-pointer"
+                        >
+                          LUZ: {visualSettings.pixelGlow ? 'ON' : 'OFF'}
+                        </button>
+                        <button
+                          onClick={() => {
+                            if (!onUpdateVisualSettings) return;
+                            const nextShake = visualSettings.screenShake > 0 ? 0 : 1;
+                            onUpdateVisualSettings({ ...visualSettings, screenShake: nextShake });
+                          }}
+                          className="pixel-btn py-1.5 px-2 text-[10px] font-pixel text-white cursor-pointer"
+                        >
+                          SHAKE: {visualSettings.screenShake > 0 ? 'ON' : 'OFF'}
+                        </button>
                         <button
                           type="button"
                           onClick={() => {
+                            if (!onUpdateVisualSettings) return;
                             soundEngine.playUiClick();
                             onUpdateVisualSettings({
                               ...visualSettings,
-                              swipeDownDrill: visualSettings.swipeDownDrill === false,
+                              cinematicSlowMo: visualSettings.cinematicSlowMo === false,
                             });
                           }}
-                          className="pixel-btn w-full py-1 px-2 text-[9px] font-pixel flex items-center justify-between text-[#D4D4D8] cursor-pointer"
+                          className="pixel-btn py-1.5 px-2 text-[9px] font-pixel text-[#FACC15] cursor-pointer col-span-2"
                         >
-                          <span>Deslizar ↓ Picar abajo</span>
-                          <span className={visualSettings.swipeDownDrill !== false ? 'text-[#F97316]' : 'text-[#71717A]'}>
-                            {visualSettings.swipeDownDrill !== false ? 'ON' : 'OFF'}
-                          </span>
+                          CÁM. LENTA: {visualSettings.cinematicSlowMo !== false ? 'ON' : 'OFF'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!onUpdateVisualSettings) return;
+                            soundEngine.playUiClick();
+                            onUpdateVisualSettings({
+                              ...visualSettings,
+                              fluidParticles: visualSettings.fluidParticles === false,
+                            });
+                          }}
+                          className="pixel-btn py-1.5 px-2 text-[9px] font-pixel text-[#38BDF8] cursor-pointer"
+                        >
+                          FLUIDOS FX: {visualSettings.fluidParticles !== false ? 'ON' : 'OFF'}
                         </button>
                       </div>
-                    )}
-                    {onUpdateKeyBindings && onUpdateVisualSettings && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            soundEngine.playUiClick();
-                            setShowGuide(true);
-                          }}
-                          className="pixel-btn w-full py-1.5 px-3 text-[10px] font-pixel text-[#A3E635] flex items-center justify-center gap-1.5 cursor-pointer"
-                        >
-                          <BookOpen className="w-3.5 h-3.5" />
-                          Manual Táctico (Guía Animada)
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            soundEngine.playUiClick();
-                            setControlsModalSection('KEYBOARD');
-                          }}
-                          className="pixel-btn w-full py-1.5 px-3 text-[10px] font-pixel text-[#FACC15] flex items-center justify-center gap-1.5 cursor-pointer"
-                        >
-                          <Keyboard className="w-3.5 h-3.5" />
-                          Editor de Teclas y Controles
-                        </button>
-                      </>
-                    )}
-                  </div>
-
-                  {/* Ficha Táctica del Operador */}
-                  <div className="space-y-1.5 border-t-2 border-[#232530] pt-3 text-[11px]">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-pixel text-[9px] text-[#38BDF8]">FICHA TÁCTICA · {chassisDef.callsign}</span>
-                      <span className="font-mono text-[10px] text-[#8E92A4]">{chassisDef.role}</span>
+                      {onUpdateVisualSettings && (
+                        <div className="space-y-1.5 pt-1">
+                          <div className="flex items-center justify-between text-[10px] font-mono text-[#8E92A4]">
+                            <span className="flex items-center gap-1">
+                              <Smartphone className="w-3 h-3 text-[#38BDF8]" />
+                              Modo Táctil Móvil
+                            </span>
+                            <div className="grid grid-cols-2 gap-1">
+                              {(
+                                [
+                                  ['GESTURES', 'Gestual'],
+                                  ['HYBRID', 'Híbrido'],
+                                ] as [TouchControlMode, string][]
+                              ).map(([tm, label]) => (
+                                <button
+                                  key={tm}
+                                  type="button"
+                                  onClick={() => {
+                                    soundEngine.playUiClick();
+                                    onUpdateVisualSettings({ ...visualSettings, touchControlMode: tm });
+                                  }}
+                                  className={`px-2 py-1 border text-[9px] font-pixel cursor-pointer ${touchMode === tm
+                                    ? 'border-[#38BDF8] bg-[#0F1B26] text-[#38BDF8]'
+                                    : 'border-[#2B2D38] bg-[#14151C] text-[#A1A1AA]'
+                                    }`}
+                                >
+                                  {label}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              soundEngine.playUiClick();
+                              onUpdateVisualSettings({
+                                ...visualSettings,
+                                swipeDownDrill: visualSettings.swipeDownDrill === false,
+                              });
+                            }}
+                            className="pixel-btn w-full py-1 px-2 text-[9px] font-pixel flex items-center justify-between text-[#D4D4D8] cursor-pointer"
+                          >
+                            <span>Deslizar ↓ Picar abajo</span>
+                            <span className={visualSettings.swipeDownDrill !== false ? 'text-[#F97316]' : 'text-[#71717A]'}>
+                              {visualSettings.swipeDownDrill !== false ? 'ON' : 'OFF'}
+                            </span>
+                          </button>
+                        </div>
+                      )}
+                      {onUpdateKeyBindings && onUpdateVisualSettings && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              soundEngine.playUiClick();
+                              setShowGuide(true);
+                            }}
+                            className="pixel-btn w-full py-1.5 px-3 text-[10px] font-pixel text-[#A3E635] flex items-center justify-center gap-1.5 cursor-pointer"
+                          >
+                            <BookOpen className="w-3.5 h-3.5" />
+                            Manual Táctico (Guía Animada)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              soundEngine.playUiClick();
+                              setControlsModalSection('KEYBOARD');
+                            }}
+                            className="pixel-btn w-full py-1.5 px-3 text-[10px] font-pixel text-[#FACC15] flex items-center justify-center gap-1.5 cursor-pointer"
+                          >
+                            <Keyboard className="w-3.5 h-3.5" />
+                            Editor de Teclas y Controles
+                          </button>
+                        </>
+                      )}
                     </div>
-                    <div className="p-2 bg-[#0E1017] border border-[#232530] space-y-1">
-                      <div className="text-[#D4D4D8]">
-                        <strong style={{ color: chassisDef.accentColor }}>{chassisDef.traitTitle}:</strong> {chassisDef.traitDesc}
+
+                    {/* Ficha Táctica del Operador */}
+                    <div className="space-y-1.5 border-t-2 border-[#232530] pt-3 text-[11px]">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-pixel text-[9px] text-[#38BDF8]">FICHA TÁCTICA · {chassisDef.callsign}</span>
+                        <span className="font-mono text-[10px] text-[#8E92A4]">{chassisDef.role}</span>
                       </div>
-                      <div className="text-[#BAE6FD]">
-                        <strong style={{ color: chassisDef.accentColor }}>✦ {chassisDef.signatureName || 'Resonancia'} [F]:</strong>{' '}
-                        {chassisDef.signatureDesc}
+                      <div className="p-2 bg-[#0E1017] border border-[#232530] space-y-1">
+                        <div className="text-[#D4D4D8]">
+                          <strong style={{ color: chassisDef.accentColor }}>{chassisDef.traitTitle}:</strong> {chassisDef.traitDesc}
+                        </div>
+                        <div className="text-[#BAE6FD]">
+                          <strong style={{ color: chassisDef.accentColor }}>✦ {chassisDef.signatureName || 'Resonancia'} [F]:</strong>{' '}
+                          {chassisDef.signatureDesc}
+                        </div>
+                        <div className="text-[#BEF264]">
+                          <strong className="text-[#A3E635]">◈ {chassisDef.tacticalName || 'Táctica'} [G]:</strong>{' '}
+                          {chassisDef.tacticalDesc}
+                        </div>
+                        {hud.belt.some(Boolean) && (
+                          <div className="pt-1 border-t border-[#232530] space-y-0.5">
+                            <div className="font-pixel text-[8px] text-[#FACC15]">CINTURÓN [1 / 2 / 3]</div>
+                            {hud.belt.map((gid, slot) => {
+                              const g = gid ? GADGETS.find((x) => x.id === gid) : null;
+                              if (!g) return null;
+                              return (
+                                <div key={slot} className="text-[10px] text-[#D4D4D8]">
+                                  <span style={{ color: g.color }}>[{slot + 1}] {g.glyph} {g.name}:</span> {g.desc}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
                       </div>
-                      <div className="text-[#BEF264]">
-                        <strong className="text-[#A3E635]">◈ {chassisDef.tacticalName || 'Táctica'} [G]:</strong>{' '}
-                        {chassisDef.tacticalDesc}
-                      </div>
-                      {hud.belt.some(Boolean) && (
-                        <div className="pt-1 border-t border-[#232530] space-y-0.5">
-                          <div className="font-pixel text-[8px] text-[#FACC15]">CINTURÓN [1 / 2 / 3]</div>
-                          {hud.belt.map((gid, slot) => {
-                            const g = gid ? GADGETS.find((x) => x.id === gid) : null;
-                            if (!g) return null;
+                    </div>
+
+                    {hud.modules.length > 0 && (
+                      <div className="space-y-2 border-t-2 border-[#232530] pt-3">
+                        <div className="font-pixel text-[10px] text-[#8E92A4]">MÓDULOS ACOPLADOS</div>
+                        <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                          {hud.modules.map((m, idx) => {
+                            const def = MODULES.find((d) => d.id === m.id);
+                            if (!def) return null;
                             return (
-                              <div key={slot} className="text-[10px] text-[#D4D4D8]">
-                                <span style={{ color: g.color }}>[{slot + 1}] {g.glyph} {g.name}:</span> {g.desc}
+                              <div key={`${m.id}-${idx}`} className="p-2 border border-[#2B2D38] bg-[#181A22] text-xs">
+                                <div className="flex items-center justify-between font-semibold text-white">
+                                  <span>
+                                    {def.glyph} {def.name} {m.mk2 ? 'MK-II' : ''}
+                                  </span>
+                                  <span style={{ color: ARCHETYPE_COLORS[def.archetype] }}>{def.archetype}</span>
+                                </div>
+                                <p className="text-[#A1A1AA] mt-0.5">{m.mk2 ? def.mk2Desc : def.shortDesc}</p>
                               </div>
                             );
                           })}
                         </div>
-                      )}
-                    </div>
-                  </div>
-
-                  {hud.modules.length > 0 && (
-                    <div className="space-y-2 border-t-2 border-[#232530] pt-3">
-                      <div className="font-pixel text-[10px] text-[#8E92A4]">MÓDULOS ACOPLADOS</div>
-                      <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
-                        {hud.modules.map((m, idx) => {
-                          const def = MODULES.find((d) => d.id === m.id);
-                          if (!def) return null;
-                          return (
-                            <div key={`${m.id}-${idx}`} className="p-2 border border-[#2B2D38] bg-[#181A22] text-xs">
-                              <div className="flex items-center justify-between font-semibold text-white">
-                                <span>
-                                  {def.glyph} {def.name} {m.mk2 ? 'MK-II' : ''}
-                                </span>
-                                <span style={{ color: ARCHETYPE_COLORS[def.archetype] }}>{def.archetype}</span>
-                              </div>
-                              <p className="text-[#A1A1AA] mt-0.5">{m.mk2 ? def.mk2Desc : def.shortDesc}</p>
-                            </div>
-                          );
-                        })}
                       </div>
-                    </div>
-                  )}
+                    )}
 
-                  <div className="flex flex-col gap-2.5 pt-1">
-                    <button
-                      onClick={togglePause}
-                      className="pixel-btn-primary w-full py-2.5 px-4 text-white font-pixel text-xs font-bold cursor-pointer"
-                    >
-                      Reanudar descenso
-                    </button>
-                    <button
-                      onClick={onRestartRun}
-                      className="pixel-btn w-full py-2.5 px-4 text-white font-pixel text-xs cursor-pointer"
-                    >
-                      Reiniciar semilla
-                    </button>
-                    <button
-                      onClick={onExitToTitle}
-                      className="w-full py-2 px-4 text-[#A1A1AA] hover:text-white text-xs font-pixel transition-colors cursor-pointer"
-                    >
-                      Abandonar pozo
-                    </button>
+                    <div className="flex flex-col gap-2.5 pt-1">
+                      <button
+                        onClick={togglePause}
+                        className="pixel-btn-primary w-full py-2.5 px-4 text-white font-pixel text-xs font-bold cursor-pointer"
+                      >
+                        Reanudar descenso
+                      </button>
+                      <button
+                        onClick={onRestartRun}
+                        className="pixel-btn w-full py-2.5 px-4 text-white font-pixel text-xs cursor-pointer"
+                      >
+                        Reiniciar semilla
+                      </button>
+                      <button
+                        onClick={onExitToTitle}
+                        className="w-full py-2 px-4 text-[#A1A1AA] hover:text-white text-xs font-pixel transition-colors cursor-pointer"
+                      >
+                        Abandonar pozo
+                      </button>
+                    </div>
                   </div>
-                </div>
                 </div>
               </div>
             )}
@@ -2544,154 +2918,246 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                 }
               }
               return (
-              <div className="absolute inset-0 bg-[#0E0F14]/95 z-40 overflow-y-auto">
-                <div className="min-h-full flex items-center justify-center p-4 sm:p-6">
-                  <div className="pixel-panel max-w-md mx-auto w-full p-6 space-y-4">
-                    <div>
-                      <div className="font-pixel text-[10px] text-[#FACC15]">
-                        {summary.victory ? 'SECUENCIA COMPLETADA' : `CAJA NEGRA · ${summary.causeOfDeath}`}
+                <div className="absolute inset-0 bg-[#0E0F14]/95 z-40 overflow-y-auto">
+                  <div className="min-h-full flex items-center justify-center p-4 sm:p-6">
+                    <div className="pixel-panel max-w-md mx-auto w-full p-6 space-y-4">
+                      <div>
+                        <div className="font-pixel text-[10px] text-[#FACC15]">
+                          {summary.victory ? 'SECUENCIA COMPLETADA' : `CAJA NEGRA · ${summary.causeOfDeath}`}
+                        </div>
+                        <h2 className="font-display text-4xl font-bold text-white mt-1">
+                          {summary.secretEnding
+                            ? 'Núcleo Inconexo Alcanzado'
+                            : summary.victory && mode === 'TRIAL'
+                              ? '¡Prueba Élite Superada!'
+                              : summary.victory
+                                ? 'Descenso Completado'
+                                : `Señal perdida a ${summary.depthMeters}m`}
+                        </h2>
                       </div>
-                      <h2 className="font-display text-4xl font-bold text-white mt-1">
-                        {summary.secretEnding
-                          ? 'Núcleo Inconexo Alcanzado'
-                          : summary.victory && mode === 'TRIAL'
-                          ? '¡Prueba Élite Superada!'
-                          : summary.victory
-                          ? 'Descenso Completado'
-                          : `Señal perdida a ${summary.depthMeters}m`}
-                      </h2>
-                    </div>
 
-                    <div className="grid grid-cols-2 gap-3.5 py-3.5 border-y-2 border-[#232530] font-mono tabular-nums">
-                      <div>
-                        <div className="font-pixel text-[9px] text-[#71717A]">PROFUNDIDAD</div>
-                        <div className="text-2xl font-bold text-white">
-                          {summary.depthMeters}m <span className="text-xs text-[#A1A1AA] font-normal">· {summary.durationSeconds}s</span>
+                      <div className="grid grid-cols-2 gap-3.5 py-3.5 border-y-2 border-[#232530] font-mono tabular-nums">
+                        <div>
+                          <div className="font-pixel text-[9px] text-[#71717A]">PROFUNDIDAD</div>
+                          <div className="text-2xl font-bold text-white">
+                            {summary.depthMeters}m <span className="text-xs text-[#A1A1AA] font-normal">· {summary.durationSeconds}s</span>
+                          </div>
+                        </div>
+                        <div>
+                          <div className="font-pixel text-[9px] text-[#71717A]">PUNTOS / COMBO</div>
+                          <div className="text-2xl font-bold text-[#FACC15]">
+                            {hud.score.toLocaleString('es-ES')} <span className="text-xs text-white font-normal">· ×{hud.maxComboMultiplier}</span>
+                          </div>
+                        </div>
+                        <div>
+                          <div className="font-pixel text-[9px] text-[#71717A]">CADENA / ESTILO</div>
+                          <div className="text-lg font-semibold text-white">
+                            ×{summary.maxChain} / {summary.parries}
+                            <span className="ml-2 font-pixel text-xs" style={{ color: styleColors[peakRank] }}>
+                              {peakRank}
+                            </span>
+                          </div>
+                        </div>
+                        <div>
+                          <div className="font-pixel text-[9px] text-[#71717A]">BOTÍN RECUPERADO</div>
+                          <div className="text-lg font-semibold text-[#FBBF24]">
+                            +{summary.isotopesSaved} ISO
+                            {summary.xpEarned ? <span className="text-[#38BDF8] ml-2">+{summary.xpEarned} XP</span> : null}
+                          </div>
                         </div>
                       </div>
-                      <div>
-                        <div className="font-pixel text-[9px] text-[#71717A]">PUNTOS / COMBO</div>
-                        <div className="text-2xl font-bold text-[#FACC15]">
-                          {hud.score.toLocaleString('es-ES')} <span className="text-xs text-white font-normal">· ×{hud.maxComboMultiplier}</span>
-                        </div>
-                      </div>
-                      <div>
-                        <div className="font-pixel text-[9px] text-[#71717A]">CADENA / ESTILO</div>
-                        <div className="text-lg font-semibold text-white">
-                          ×{summary.maxChain} / {summary.parries}
-                          <span className="ml-2 font-pixel text-xs" style={{ color: styleColors[peakRank] }}>
-                            {peakRank}
-                          </span>
-                        </div>
-                      </div>
-                      <div>
-                        <div className="font-pixel text-[9px] text-[#71717A]">BOTÍN RECUPERADO</div>
-                        <div className="text-lg font-semibold text-[#FBBF24]">
-                          +{summary.isotopesSaved} ISO
-                          {summary.xpEarned ? <span className="text-[#38BDF8] ml-2">+{summary.xpEarned} XP</span> : null}
-                        </div>
-                      </div>
-                    </div>
 
-                    {matDrops.length > 0 && (
-                      <div className="p-3 border-2 border-[#38BDF8]/40 bg-[#0F172A]/60 space-y-1.5">
-                        <div className="font-pixel text-[9px] text-[#38BDF8]">MATERIALES RECOLECTADOS</div>
-                        <div className="flex flex-wrap gap-2.5">
-                          {matDrops.map((m) => (
-                            <div key={m.id} className="flex items-center gap-1.5 text-xs font-mono text-white">
-                              <MaterialMiniIcon matId={m.id} size={16} />
-                              <span className="text-[#A1A1AA]">{m.name}:</span>
-                              <span className="font-bold text-[#FACC15]">+{finalMats[m.id]}</span>
+                      {matDrops.length > 0 && (
+                        <div className="p-3 border-2 border-[#38BDF8]/40 bg-[#0F172A]/60 space-y-1.5">
+                          <div className="font-pixel text-[9px] text-[#38BDF8]">MATERIALES RECOLECTADOS</div>
+                          <div className="flex flex-wrap gap-2.5">
+                            {matDrops.map((m) => (
+                              <div key={m.id} className="flex items-center gap-1.5 text-xs font-mono text-white">
+                                <MaterialMiniIcon matId={m.id} size={16} />
+                                <span className="text-[#A1A1AA]">{m.name}:</span>
+                                <span className="font-bold text-[#FACC15]">+{finalMats[m.id]}</span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {(summary.discoveredArtifacts?.length || 0) > 0 && (
+                        <div className="p-3 border-2 border-[#FACC15]/70 bg-[#1E1A0E]/80 space-y-1.5">
+                          <div className="font-pixel text-[9px] text-[#FACC15]">ARTEFACTOS DEL ARQUITECTO ENCONTRADOS</div>
+                          <div className="flex flex-wrap gap-2.5">
+                            {(summary.discoveredArtifacts || []).map((artId) => {
+                              const art = ARTIFACTS.find((a) => a.id === artId);
+                              if (!art) return null;
+                              return (
+                                <div key={artId} className="flex items-center gap-1.5 text-xs font-mono text-white">
+                                  <ArtifactMiniIcon artifactId={artId} size={18} />
+                                  <span style={{ color: art.color }} className="font-bold">
+                                    {art.name}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
+                      {summary.newUnlocks.length > 0 && (
+                        <div className="p-3 border-2 border-[#A3E635]/60 bg-[#A3E635]/10 space-y-1">
+                          <div className="font-pixel text-[10px] text-[#A3E635]">NUEVOS DESBLOQUEOS</div>
+                          {summary.newUnlocks.map((u) => (
+                            <div key={u} className="text-xs text-white">
+                              ★ {u}
                             </div>
                           ))}
                         </div>
-                      </div>
-                    )}
+                      )}
 
-                    {(summary.discoveredArtifacts?.length || 0) > 0 && (
-                      <div className="p-3 border-2 border-[#FACC15]/70 bg-[#1E1A0E]/80 space-y-1.5">
-                        <div className="font-pixel text-[9px] text-[#FACC15]">ARTEFACTOS DEL ARQUITECTO ENCONTRADOS</div>
-                        <div className="flex flex-wrap gap-2.5">
-                          {(summary.discoveredArtifacts || []).map((artId) => {
-                            const art = ARTIFACTS.find((a) => a.id === artId);
-                            if (!art) return null;
-                            return (
-                              <div key={artId} className="flex items-center gap-1.5 text-xs font-mono text-white">
-                                <ArtifactMiniIcon artifactId={artId} size={18} />
-                                <span style={{ color: art.color }} className="font-bold">
-                                  {art.name}
-                                </span>
-                              </div>
-                            );
-                          })}
+                      {affordableNow.length > 0 && (
+                        <div className="p-3 border-2 border-[#FACC15]/60 bg-[#FACC15]/10 space-y-1">
+                          <div className="font-pixel text-[10px] text-[#FACC15]">¡LISTO EN LA TIENDA ({affordableNow.length})!</div>
+                          {affordableNow.slice(0, 3).map((item) => (
+                            <div key={item} className="text-xs text-white font-mono">
+                              → {item}
+                            </div>
+                          ))}
                         </div>
-                      </div>
-                    )}
+                      )}
 
-                    {summary.newUnlocks.length > 0 && (
-                      <div className="p-3 border-2 border-[#A3E635]/60 bg-[#A3E635]/10 space-y-1">
-                        <div className="font-pixel text-[10px] text-[#A3E635]">NUEVOS DESBLOQUEOS</div>
-                        {summary.newUnlocks.map((u) => (
-                          <div key={u} className="text-xs text-white">
-                            ★ {u}
+                      {/* Body Reconstruction Checkpoint Selector on Death (Campaign Mode) */}
+                      {!summary.victory && mode === 'CAMPAIGN' && (() => {
+                        const builtElevs = Array.from(
+                          new Set([...(archive.unlockedElevators || []), ...(summary.elevatorsBuilt || [])])
+                        ).sort((a, b) => b - a);
+                        const bioDiscount = archive.infra?.elevatorUnlock || 0;
+                        return (
+                          <div className="p-3 border-2 border-[#38BDF8]/60 bg-[#0B1422] space-y-2.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-pixel text-[10px] text-[#38BDF8]">BIO-IMPRESIÓN Y ASCENSORES</span>
+                              {bioDiscount > 0 && (
+                                <span className="font-mono text-[10px] text-[#A3E635]">-{bioDiscount * 10}% coste</span>
+                              )}
+                            </div>
+                            {builtElevs.length === 0 ? (
+                              <div className="text-xs text-[#94A3B8] leading-relaxed">
+                                Ningún ascensor ensamblado todavía. Alcanza la estación de <strong className="text-white">350m</strong> para usar tu kit inicial.
+                              </div>
+                            ) : (
+                              <div className="space-y-2 max-h-44 overflow-y-auto pr-1">
+                                {builtElevs.map((elevDepth) => {
+                                  const stInfo = ELEVATOR_STATIONS.find((s) => s.depth === elevDepth);
+                                  const cost = getReconstructionCost(elevDepth, bioDiscount);
+                                  const isoOk = archive.isotopes >= cost.isoCost;
+                                  const matOk = Object.entries(cost.matCost).every(
+                                    ([k, need]) => (archive.materials?.[k as MaterialId] || 0) >= (need || 0)
+                                  );
+                                  const canRecon = isoOk && matOk && Boolean(onContinueFromElevator);
+                                  return (
+                                    <div
+                                      key={elevDepth}
+                                      className={`p-2.5 border bg-[#101829] space-y-1.5 ${canRecon ? 'border-[#38BDF8]/70' : 'border-[#F43F5E]/50 opacity-85'
+                                        }`}
+                                    >
+                                      <div className="flex items-center justify-between gap-2">
+                                        <span className="font-display text-sm font-bold text-white">
+                                          {elevDepth}m · {stInfo?.name || 'Estación Sellada'}
+                                        </span>
+                                        {canRecon ? (
+                                          <button
+                                            type="button"
+                                            onClick={() => onContinueFromElevator?.(elevDepth)}
+                                            className="pixel-btn-primary px-2.5 py-1 font-pixel text-[9px] text-white cursor-pointer shrink-0"
+                                          >
+                                            Reconstruir ▶
+                                          </button>
+                                        ) : (
+                                          <span className="font-pixel text-[8px] text-[#FDA4AF] shrink-0">SIN MATERIALES</span>
+                                        )}
+                                      </div>
+                                      <div className="flex flex-wrap items-center gap-2 font-mono text-[10px] text-[#CBD5E1]">
+                                        <span className={isoOk ? 'text-[#A3E635]' : 'text-[#FDA4AF]'}>
+                                          {archive.isotopes}/{cost.isoCost} ISO
+                                        </span>
+                                        {Object.entries(cost.matCost).map(([mId, need]) => {
+                                          const have = archive.materials?.[mId as MaterialId] || 0;
+                                          const ok = have >= (need || 0);
+                                          return (
+                                            <span key={mId} className={ok ? 'text-[#A3E635]' : 'text-[#FDA4AF]'}>
+                                              {mId}: {have}/{need}
+                                            </span>
+                                          );
+                                        })}
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                                {!builtElevs.some((d) => {
+                                  const c = getReconstructionCost(d, bioDiscount);
+                                  return (
+                                    archive.isotopes >= c.isoCost &&
+                                    Object.entries(c.matCost).every(([k, n]) => (archive.materials?.[k as MaterialId] || 0) >= (n || 0))
+                                  );
+                                }) && (
+                                    <div className="text-[11px] text-[#FDA4AF] font-mono">
+                                      Sin materiales suficientes para bio-imprimir un cuerpo: reinicia desde 0m para recolectar.
+                                    </div>
+                                  )}
+                              </div>
+                            )}
                           </div>
-                        ))}
-                      </div>
-                    )}
+                        );
+                      })()}
 
-                    {affordableNow.length > 0 && (
-                      <div className="p-3 border-2 border-[#FACC15]/60 bg-[#FACC15]/10 space-y-1">
-                        <div className="font-pixel text-[10px] text-[#FACC15]">¡LISTO EN LA TIENDA ({affordableNow.length})!</div>
-                        {affordableNow.slice(0, 3).map((item) => (
-                          <div key={item} className="text-xs text-white font-mono">
-                            → {item}
-                          </div>
-                        ))}
+                      <div className="flex flex-col sm:flex-row gap-3 pt-1">
+                        <button
+                          onClick={onRestartRun}
+                          className="pixel-btn-primary flex-1 py-2.5 px-4 text-white font-pixel text-xs font-bold flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap"
+                        >
+                          <RotateCcw className="w-4 h-4" />
+                          Jugar de nuevo
+                        </button>
+                        <button
+                          onClick={onGoToArchive}
+                          className="pixel-btn-gold flex-1 py-2.5 px-4 text-white font-pixel text-xs font-bold cursor-pointer whitespace-nowrap"
+                        >
+                          Tienda de Equipo
+                        </button>
                       </div>
-                    )}
-
-                    <div className="flex flex-col sm:flex-row gap-3 pt-1">
-                      <button
-                        onClick={onRestartRun}
-                        className="pixel-btn-primary flex-1 py-2.5 px-4 text-white font-pixel text-xs font-bold flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap"
-                      >
-                        <RotateCcw className="w-4 h-4" />
-                        Jugar de nuevo
-                      </button>
-                      <button
-                        onClick={onGoToArchive}
-                        className="pixel-btn-gold flex-1 py-2.5 px-4 text-white font-pixel text-xs font-bold cursor-pointer whitespace-nowrap"
-                      >
-                        Tienda de Equipo
-                      </button>
                     </div>
                   </div>
                 </div>
-              </div>
               );
             })()}
-          </div>
 
-          {/* Non-Blocking Interactive HUD Ability / UI Explainer Strip */}
-          {hudInfoBanner && !paused && !summary && (
-            <div
-              className="w-full max-w-[520px] pt-1.5 shrink-0 cursor-pointer"
-              onClick={() => setHudInfoBanner(null)}
-            >
+            {/* Floating Non-Shifting HUD Ability / UI Explainer Overlay inside Viewport */}
+            {hudInfoBanner && !paused && !summary && (
               <div
-                className="px-3 py-1.5 bg-[#12131A]/95 border text-[11px] leading-snug flex items-start justify-between gap-2"
-                style={{ borderColor: hudInfoBanner.color }}
+                className="absolute bottom-2.5 left-2.5 right-2.5 z-25 pointer-events-auto cursor-pointer"
+                onTouchStart={(e) => {
+                  e.stopPropagation();
+                  e.preventDefault();
+                  setHudInfoBanner(null);
+                }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setHudInfoBanner(null);
+                }}
               >
-                <div className="min-w-0">
-                  <span className="font-pixel text-[9px] mr-1.5" style={{ color: hudInfoBanner.color }}>
-                    {hudInfoBanner.title}:
-                  </span>
-                  <span className="text-[#E4E4E7]">{hudInfoBanner.desc}</span>
+                <div
+                  className="px-3 py-1.5 bg-[#0D0E14]/95 border text-[11px] leading-snug flex items-start justify-between gap-2 shadow-[0_6px_18px_rgba(0,0,0,0.72)]"
+                  style={{ borderColor: hudInfoBanner.color }}
+                >
+                  <div className="min-w-0">
+                    <span className="font-pixel text-[9px] mr-1.5" style={{ color: hudInfoBanner.color }}>
+                      {hudInfoBanner.title}:
+                    </span>
+                    <span className="text-[#E4E4E7]">{hudInfoBanner.desc}</span>
+                  </div>
+                  <span className="font-pixel text-[9px] text-[#71717A] shrink-0">✕</span>
                 </div>
-                <span className="font-pixel text-[9px] text-[#71717A] shrink-0">✕</span>
               </div>
-            </div>
-          )}
+            )}
+          </div>
 
           {/* Fixed Zero-Overlap Mobile Tactical Action Dock */}
           {!paused && !summary && (
@@ -2701,36 +3167,25 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                   type="button"
                   onTouchStart={(e) => {
                     e.preventDefault();
+                    lastDockTouchMsRef.current = performance.now();
                     if (isOverdriveReady) {
                       edgeQueue.current.overdrive = true;
-                    } else {
-                      soundEngine.playUiClick();
-                      showHudInfo(
-                        '⚡ OVERDRIVE SÍSMICO',
-                        'Al 100% pausa el drenaje de O₂, rompe escoria de 1 golpe y perfora varios bloques seguidos.',
-                        '#FACC15'
-                      );
+                      setHudInfoBanner(null);
                     }
                   }}
                   onClick={() => {
+                    if (performance.now() - lastDockTouchMsRef.current < 400) return;
                     if (isOverdriveReady) {
                       edgeQueue.current.overdrive = true;
-                    } else {
-                      soundEngine.playUiClick();
-                      showHudInfo(
-                        '⚡ OVERDRIVE SÍSMICO',
-                        'Al 100% pausa el drenaje de O₂, rompe escoria de 1 golpe y perfora varios bloques seguidos.',
-                        '#FACC15'
-                      );
+                      setHudInfoBanner(null);
                     }
                   }}
-                  className={`relative overflow-hidden pixel-btn px-2 py-1.5 font-pixel text-[9px] shrink-0 cursor-pointer ${
-                    isOverdriveReady
-                      ? 'border-[#FACC15] text-[#FACC15] animate-pulse'
-                      : isOverdriveActive
-                        ? 'border-[#FFFFFF] text-white'
-                        : 'border-[#2B2D38] text-[#A1A1AA]'
-                  }`}
+                  className={`relative overflow-hidden pixel-btn px-2 py-1.5 font-pixel text-[9px] shrink-0 cursor-pointer ${isOverdriveReady
+                    ? 'border-[#FACC15] text-[#FACC15] animate-pulse'
+                    : isOverdriveActive
+                      ? 'border-[#FFFFFF] text-white'
+                      : 'border-[#2B2D38] text-[#A1A1AA]'
+                    }`}
                 >
                   <span className="absolute inset-y-0 left-0 bg-[#FACC15]/20" style={{ width: `${overdrivePct}%` }} />
                   <span className="relative z-10">{isOverdriveActive ? 'OVR!' : `⚡ ${overdrivePct}%`}</span>
@@ -2740,29 +3195,19 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                   type="button"
                   onTouchStart={(e) => {
                     e.preventDefault();
-                    if (hud.resonanceCharge >= 100) {
-                      simRef.current?.triggerOperatorResonance();
-                    } else {
-                      soundEngine.playUiClick();
-                      showHudInfo(
-                        `✦ ${chassisDef.signatureName || 'RESONANCIA'}`,
-                        `${chassisDef.signatureDesc} (Cargas con cadenas y perforación).`,
-                        chassisDef.accentColor
-                      );
+                    lastDockTouchMsRef.current = performance.now();
+                    if (hud.resonanceCharge >= 100 && simRef.current?.triggerOperatorResonance()) {
+                      setHudInfoBanner(null);
                     }
                   }}
                   onClick={() => {
-                    if (hud.resonanceCharge >= 100 && simRef.current?.triggerOperatorResonance()) return;
-                    soundEngine.playUiClick();
-                    showHudInfo(
-                      `✦ ${chassisDef.signatureName || 'RESONANCIA'}`,
-                      `${chassisDef.signatureDesc} (Cargas con cadenas y perforación).`,
-                      chassisDef.accentColor
-                    );
+                    if (performance.now() - lastDockTouchMsRef.current < 400) return;
+                    if (hud.resonanceCharge >= 100 && simRef.current?.triggerOperatorResonance()) {
+                      setHudInfoBanner(null);
+                    }
                   }}
-                  className={`relative overflow-hidden pixel-btn px-2 py-1.5 font-pixel text-[9px] shrink-0 cursor-pointer ${
-                    hud.resonanceCharge >= 100 ? 'animate-pulse text-white' : 'border-[#2B2D38] text-[#A1A1AA]'
-                  }`}
+                  className={`relative overflow-hidden pixel-btn px-2 py-1.5 font-pixel text-[9px] shrink-0 cursor-pointer ${hud.resonanceCharge >= 100 ? 'animate-pulse text-white' : 'border-[#2B2D38] text-[#A1A1AA]'
+                    }`}
                   style={
                     hud.resonanceCharge >= 100
                       ? { borderColor: chassisDef.accentColor, color: chassisDef.accentColor }
@@ -2780,37 +3225,64 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                   type="button"
                   onTouchStart={(e) => {
                     e.preventDefault();
-                    if (hud.tacticalReadyRatio >= 1) {
-                      simRef.current?.triggerOperatorTactical();
-                    } else {
-                      soundEngine.playUiClick();
-                      showHudInfo(
-                        `◈ ${chassisDef.tacticalName || 'TÁCTICA'}`,
-                        `${chassisDef.tacticalDesc} (Habilidad activa de recarga rápida).`,
-                        '#A3E635'
-                      );
+                    lastDockTouchMsRef.current = performance.now();
+                    if (hud.tacticalReadyRatio >= 1 && simRef.current?.triggerOperatorTactical()) {
+                      setHudInfoBanner(null);
                     }
                   }}
                   onClick={() => {
-                    if (hud.tacticalReadyRatio >= 1 && simRef.current?.triggerOperatorTactical()) return;
-                    soundEngine.playUiClick();
-                    showHudInfo(
-                      `◈ ${chassisDef.tacticalName || 'TÁCTICA'}`,
-                      `${chassisDef.tacticalDesc} (Habilidad activa de recarga rápida).`,
-                      '#A3E635'
-                    );
+                    if (performance.now() - lastDockTouchMsRef.current < 400) return;
+                    if (hud.tacticalReadyRatio >= 1 && simRef.current?.triggerOperatorTactical()) {
+                      setHudInfoBanner(null);
+                    }
                   }}
-                  className={`relative overflow-hidden pixel-btn px-2 py-1.5 font-pixel text-[9px] shrink-0 cursor-pointer ${
-                    hud.tacticalReadyRatio >= 1
-                      ? 'border-[#A3E635] text-[#A3E635] animate-pulse'
-                      : 'border-[#2B2D38] text-[#A1A1AA]'
-                  }`}
+                  className={`relative overflow-hidden pixel-btn px-2 py-1.5 font-pixel text-[9px] shrink-0 cursor-pointer ${hud.tacticalReadyRatio >= 1
+                    ? 'border-[#A3E635] text-[#A3E635] animate-pulse'
+                    : 'border-[#2B2D38] text-[#A1A1AA]'
+                    }`}
                 >
                   <span
                     className="absolute inset-y-0 left-0 bg-[#A3E635]/20"
                     style={{ width: `${Math.round(hud.tacticalReadyRatio * 100)}%` }}
                   />
                   <span className="relative z-10">◈ {Math.round(hud.tacticalReadyRatio * 100)}%</span>
+                </button>
+
+                <button
+                  type="button"
+                  onTouchStart={(e) => {
+                    e.preventDefault();
+                    lastDockTouchMsRef.current = performance.now();
+                    if (hud.tetherReadyRatio >= 1) {
+                      setGrappleAimActive((prev) => !prev);
+                    } else {
+                      edgeQueue.current.tether = true;
+                    }
+                    setHudInfoBanner(null);
+                  }}
+                  onClick={() => {
+                    if (performance.now() - lastDockTouchMsRef.current < 400) return;
+                    if (hud.tetherReadyRatio >= 1) {
+                      setGrappleAimActive((prev) => !prev);
+                    } else {
+                      edgeQueue.current.tether = true;
+                    }
+                    setHudInfoBanner(null);
+                  }}
+                  title="Garfio Cinético [T], clic central o Shift+Clic: engarfia roca densa, escala repisas o extrae bloque bajo pies a un hueco seguro."
+                  className={`relative overflow-hidden pixel-btn px-2 py-1.5 font-pixel text-[9px] shrink-0 cursor-pointer ${
+                    grappleAimActive
+                      ? 'border-[#FACC15] bg-[#1E1A0E] text-[#FACC15] animate-pulse'
+                      : hud.tetherReadyRatio >= 1
+                        ? 'border-[#38BDF8] text-[#38BDF8]'
+                        : 'border-[#2B2D38] text-[#71717A]'
+                  }`}
+                >
+                  <span
+                    className="absolute inset-y-0 left-0 bg-[#38BDF8]/18"
+                    style={{ width: `${Math.round(hud.tetherReadyRatio * 100)}%` }}
+                  />
+                  <span className="relative z-10">⛓ {Math.round(hud.tetherReadyRatio * 100)}%</span>
                 </button>
 
                 {hud.belt.map((gid, slot) => {
@@ -2822,9 +3294,13 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                       type="button"
                       onTouchStart={(e) => {
                         e.preventDefault();
+                        lastDockTouchMsRef.current = performance.now();
                         simRef.current?.useBeltGadget(slot);
                       }}
-                      onClick={() => simRef.current?.useBeltGadget(slot)}
+                      onClick={() => {
+                        if (performance.now() - lastDockTouchMsRef.current < 400) return;
+                        simRef.current?.useBeltGadget(slot);
+                      }}
                       className="pixel-btn px-2 py-1.5 text-[9px] font-mono text-white bg-[#12131A] shrink-0 cursor-pointer"
                       style={{ borderColor: g.color }}
                       title={`${g.name}: ${g.desc}`}
@@ -2838,20 +3314,30 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                   type="button"
                   onTouchStart={(e) => {
                     e.preventDefault();
+                    lastDockTouchMsRef.current = performance.now();
                     soundEngine.playUiClick();
-                    showHudInfo(
-                      'LEYENDA HUD',
-                      '⚡ Overdrive · ✦ Resonancia · ◈ Táctica · 🛡️ Absorbe 1 aplastamiento. Toca cualquier botón o abre Manual Táctico.',
-                      '#38BDF8'
-                    );
+                    if (hudInfoBanner) {
+                      setHudInfoBanner(null);
+                    } else {
+                      showHudInfo(
+                        `HABILIDADES · ${chassisDef.name}`,
+                        `⚡ Overdrive (corta 1 golpe) · ✦ ${chassisDef.signatureName || 'Resonancia'}: ${chassisDef.signatureDesc} · ◈ ${chassisDef.tacticalName || 'Táctica'}: ${chassisDef.tacticalDesc} · Pulsa 📖 para Manual Táctico.`,
+                        '#38BDF8'
+                      );
+                    }
                   }}
                   onClick={() => {
+                    if (performance.now() - lastDockTouchMsRef.current < 400) return;
                     soundEngine.playUiClick();
-                    showHudInfo(
-                      'LEYENDA HUD',
-                      '⚡ Overdrive · ✦ Resonancia · ◈ Táctica · 🛡️ Absorbe 1 aplastamiento. Toca cualquier botón o abre Manual Táctico.',
-                      '#38BDF8'
-                    );
+                    if (hudInfoBanner) {
+                      setHudInfoBanner(null);
+                    } else {
+                      showHudInfo(
+                        `HABILIDADES · ${chassisDef.name}`,
+                        `⚡ Overdrive (corta 1 golpe) · ✦ ${chassisDef.signatureName || 'Resonancia'}: ${chassisDef.signatureDesc} · ◈ ${chassisDef.tacticalName || 'Táctica'}: ${chassisDef.tacticalDesc} · Pulsa 📖 para Manual Táctico.`,
+                        '#38BDF8'
+                      );
+                    }
                   }}
                   aria-label="Explicación del HUD"
                   className="pixel-btn px-1.5 py-1.5 font-pixel text-[9px] border-[#38BDF8]/60 text-[#38BDF8] shrink-0 cursor-pointer"
@@ -2868,13 +3354,12 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                     edgeQueue.current.dash = true;
                   }}
                   onClick={() => (edgeQueue.current.dash = true)}
-                  className={`pixel-btn px-3 py-1.5 font-pixel text-[9px] relative overflow-hidden shrink-0 ${
-                    hud.isFallingPlayer
-                      ? 'border-[#F43F5E] bg-[#2A1018] text-[#FDA4AF]'
-                      : hud.dashReadyRatio >= 1
-                        ? 'border-[#38BDF8] bg-[#0F1B26] text-[#38BDF8]'
-                        : 'border-[#2B2D38] bg-[#12131A] text-[#71717A]'
-                  }`}
+                  className={`pixel-btn px-3 py-1.5 font-pixel text-[9px] relative overflow-hidden shrink-0 ${hud.isFallingPlayer
+                    ? 'border-[#F43F5E] bg-[#2A1018] text-[#FDA4AF]'
+                    : hud.dashReadyRatio >= 1
+                      ? 'border-[#38BDF8] bg-[#0F1B26] text-[#38BDF8]'
+                      : 'border-[#2B2D38] bg-[#12131A] text-[#71717A]'
+                    }`}
                 >
                   <span
                     className="absolute inset-y-0 left-0 bg-[#38BDF8]/20"
@@ -2904,11 +3389,10 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                 </div>
                 <span className="font-mono text-xs text-[#71717A]">▶</span>
                 <div
-                  className={`absolute top-1/2 left-1/2 w-10 h-10 -ml-5 -mt-5 border-2 pointer-events-none flex items-center justify-center transition-colors ${
-                    sliderNub.active
-                      ? 'border-[#38BDF8] bg-[#38BDF8]/25 text-white'
-                      : 'border-[#3F4354] bg-[#1B1E29]/80 text-[#71717A]'
-                  }`}
+                  className={`absolute top-1/2 left-1/2 w-10 h-10 -ml-5 -mt-5 border-2 pointer-events-none flex items-center justify-center transition-colors ${sliderNub.active
+                    ? 'border-[#38BDF8] bg-[#38BDF8]/25 text-white'
+                    : 'border-[#3F4354] bg-[#1B1E29]/80 text-[#71717A]'
+                    }`}
                   style={{
                     transform: `translate3d(${Math.round(sliderNub.x * 54)}px, ${Math.round(sliderNub.y * 10)}px, 0)`,
                   }}
@@ -2926,13 +3410,12 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                     edgeQueue.current.dash = true;
                   }}
                   onClick={() => (edgeQueue.current.dash = true)}
-                  className={`pixel-btn px-3 min-w-[74px] flex flex-col items-center justify-center relative overflow-hidden touch-game-surface ${
-                    hud.isFallingPlayer
-                      ? 'border-[#F43F5E] text-[#FDA4AF]'
-                      : hud.dashReadyRatio >= 1
+                  className={`pixel-btn px-3 min-w-[74px] flex flex-col items-center justify-center relative overflow-hidden touch-game-surface ${hud.isFallingPlayer
+                    ? 'border-[#F43F5E] text-[#FDA4AF]'
+                    : hud.dashReadyRatio >= 1
                       ? 'border-[#38BDF8] text-[#38BDF8]'
                       : 'text-[#71717A]'
-                  }`}
+                    }`}
                 >
                   <span
                     className="absolute inset-y-0 left-0 bg-[#38BDF8]/18"
@@ -3086,9 +3569,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                   <div
                     key={s.archetype}
                     title={s.desc}
-                    className={`px-2 py-1 border text-[11px] flex items-center justify-between gap-2 ${
-                      s.tier >= 1 ? 'bg-[#131822]' : 'bg-[#0E0F14] opacity-75'
-                    }`}
+                    className={`px-2 py-1 border text-[11px] flex items-center justify-between gap-2 ${s.tier >= 1 ? 'bg-[#131822]' : 'bg-[#0E0F14] opacity-75'
+                      }`}
                     style={{ borderColor: s.tier >= 1 ? ARCHETYPE_COLORS[s.archetype] : '#262834' }}
                   >
                     <span className="truncate font-semibold text-white">{s.label}</span>

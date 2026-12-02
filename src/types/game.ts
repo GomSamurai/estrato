@@ -44,9 +44,14 @@ export type RigPose =
   | 'FALL'
   | 'SLAM_DIVE'
   | 'CLIMB'
+  | 'WALL_CLING'
   | 'DRILL_STRIKE'
   | 'SWAP_CAST'
+  | 'TETHER_CAST'
+  | 'GRAPPLE_REEL'
   | 'PARRY_SLASH'
+  | 'HURT_FLINCH'
+  | 'LAND_SQUASH'
   | 'DASH';
 
 export type CrtMode = 'OFF' | 'SUBTLE' | 'ARCADE';
@@ -61,6 +66,7 @@ export type ControlAction =
   | 'drill'
   | 'swapLeft'
   | 'swapRight'
+  | 'tether'
   | 'dash'
   | 'overdrive'
   | 'slam'
@@ -70,6 +76,18 @@ export type ControlAction =
   | 'gadget2'
   | 'gadget3'
   | 'pause';
+
+export type EnemySpeciesId =
+  | 'LITHOPHAGE'
+  | 'THERMAL_LEECH'
+  | 'CORRUPT_DRONE'
+  | 'SPORE_STALKER'
+  | 'AUTONOMOUS_SAPPER'
+  | 'CRYSTAL_MIMIC'
+  | 'CHRONOLITH_WRAITH'
+  | 'HIVE_ARCHON';
+
+export type FluidKind = 'NONE' | 'WATER' | 'ACID' | 'LAVA' | 'CRYO' | 'MIASMA';
 
 export type KeyBindingSlot = [string, string | null];
 export type KeyBindings = Record<ControlAction, KeyBindingSlot>;
@@ -85,6 +103,8 @@ export interface VisualSettings {
   cameraAnchorY?: number;
   swipeDownDrill?: boolean;
   skipIntro?: boolean;
+  cinematicSlowMo?: boolean;
+  fluidParticles?: boolean;
   visualDefaultsVersion?: number;
 }
 
@@ -119,10 +139,54 @@ export interface AcidPuddle {
 }
 
 export interface RadarMilestone {
-  kind: 'SEAL' | 'BREACH' | 'VAULT' | 'BIFURCATION' | 'GUARDIAN';
+  kind: 'SEAL' | 'BREACH' | 'VAULT' | 'BIFURCATION' | 'GUARDIAN' | 'ELEVATOR';
   depth: number;
   label: string;
   color: string;
+}
+
+export type InRunCinematicKind =
+  | 'SURFACE_DROP'
+  | 'ELEVATOR_BUILT'
+  | 'BODY_RECONSTRUCTION'
+  | 'STRATUM_THRESHOLD'
+  | 'BOSS_CONFRONTATION'
+  | 'FINAL_CHRONOLITH';
+
+export interface InRunCinematicEvent {
+  id: string;
+  kind: InRunCinematicKind;
+  title: string;
+  subtitle: string;
+  lines: string[];
+  accentColor: string;
+  depth: number;
+  chassisId: ChassisId;
+  speaker?: StorySpeaker;
+  stratumId?: number;
+  bossId?: string;
+}
+
+export interface PendingElevatorPrompt {
+  stationId: string;
+  depth: number;
+  name: string;
+  zone: string;
+  hidden: boolean;
+  isCorporateFunded: boolean;
+  isoCost: number;
+  matCost: Partial<MaterialBag>;
+  loreNote: string;
+}
+
+export interface NearbyElevatorHint {
+  stationId: string;
+  name: string;
+  depth: number;
+  distanceMeters: number;
+  hidden: boolean;
+  built: boolean;
+  side: 'LEFT' | 'CENTER' | 'RIGHT';
 }
 
 export type CellState =
@@ -165,7 +229,9 @@ export type CellState =
   | 'MAGNET_COIL'
   | 'CRYO_SLAG'
   | 'SEISMIC_BELL'
-  | 'BIO_SPORE';
+  | 'BIO_SPORE'
+  | 'ELEVATOR_GATE'
+  | 'BEDROCK';
 
 export type RoomArchetype =
   | 'STANDARD'
@@ -174,7 +240,16 @@ export type RoomArchetype =
   | 'ZIGZAG_CORRIDOR'
   | 'OPEN_CAVERN'
   | 'SECRET_VAULT'
-  | 'MINING_HALL';
+  | 'MINING_HALL'
+  | 'SWAP_LOCK_VAULT'
+  | 'PRISM_BRIDGE_PUZZLE'
+  | 'MINE_CORRIDOR_PUZZLE'
+  | 'GRAVITY_KEY_SHAFT'
+  | 'TECTONIC_NARROWING'
+  | 'ABYSSAL_GROTTO'
+  | 'TECTONIC_FISSURE'
+  | 'COMPACTION_CHAMBER'
+  | 'LABYRINTH_CHOKE';
 
 export type ColorSymbol = 'CIRCLE' | 'DIAGONALS' | 'CHEVRON' | 'CROSS' | 'RETICLE';
 
@@ -191,7 +266,8 @@ export interface Cell {
   fuseMax: number;
   chainLevel: number;
   detonateTimer: number;
-  hp: number; // for SLAG (5), RIVET (99), MONOLITH (99)
+  hp: number; // for SLAG (5), RIVET (99), MONOLITH (99), BEDROCK (14)
+  maxHp?: number; // initial max HP for progressive fracture rendering
   fallOffset: number; // sub-cell vertical offset [0..1)
   fallDistance: number; // rows fallen in current fall
   fallSpeed?: number; // current vertical velocity in cells/s for real acceleration
@@ -216,6 +292,11 @@ export interface Cell {
   acidCorrodeTimer?: number;
   bounceAnim?: number;
   artifactId?: ArtifactId;
+  elevatorId?: string;
+  elevatorDepth?: number;
+  elevatorHidden?: boolean;
+  meltProgress?: number;
+  crushWarnFrames?: number;
 }
 
 export interface ModuleDef {
@@ -288,6 +369,12 @@ export interface ChassisDef {
     artifact: string;
     lastBreath: string;
   };
+  personalLogs?: Array<{
+    minLevel: number;
+    minDepth: number;
+    title: string;
+    body: string;
+  }>;
 }
 
 export interface StratumPalette {
@@ -327,7 +414,13 @@ export type RelicId =
   | 'REL_ALCHEMIST_RING'
   | 'REL_ARCHITECT_SHARD'
   | 'REL_ARTIFACT_SCANNER'
-  | 'REL_RESONANCE_COIL';
+  | 'REL_RESONANCE_COIL'
+  | 'REL_HYDRO_MEMBRANE'
+  | 'REL_PITON_CLAWS'
+  | 'REL_TETHER_WINCH'
+  | 'REL_XENO_HUNTER'
+  | 'REL_THERMAL_SIPHON'
+  | 'REL_APEX_ADRENALINE';
 
 export type GadgetId =
   | 'GAD_O2_CELL'
@@ -337,7 +430,11 @@ export type GadgetId =
   | 'GAD_REPAIR_SHIELD'
   | 'GAD_OVERDRIVE_INJ'
   | 'GAD_SONAR_PULSE'
-  | 'GAD_RESONANCE_CELL';
+  | 'GAD_RESONANCE_CELL'
+  | 'GAD_CRYO_SIPHON'
+  | 'GAD_EMP_PULSE'
+  | 'GAD_ACID_FLASK'
+  | 'GAD_GRAPPLE_ANCHOR';
 
 export type ArtifactId =
   | 'ART_01'
@@ -434,7 +531,8 @@ export type HazardType =
   | 'MAGMA_UPDRAFT'
   | 'PRESSURE_PULSE'
   | 'PHASE_STORM'
-  | 'VOID_RIFT';
+  | 'VOID_RIFT'
+  | 'COMPACTION_WAVE';
 
 export interface StoryChoice {
   id: string;
@@ -464,7 +562,10 @@ export interface StoryTransmission {
     | 'CHRONOLITH_INTRO'
     | 'CHRONOLITH_DEFEAT'
     | 'DIRECTOR_LOW_O2'
-    | 'DIRECTOR_HIGH_STREAK';
+    | 'DIRECTOR_HIGH_STREAK'
+    | 'ELEVATOR_DISCOVERED'
+    | 'ELEVATOR_BUILT_FIRST'
+    | 'RECONSTRUCTION_NOTICE';
   title: string;
   lines: string[];
   choices?: StoryChoice[];
@@ -564,6 +665,78 @@ export interface RigUpgrades {
   armorTier: number; // 0..5
   capacitorTier: number; // 0..5
   magnetTier: number; // 0..5
+  tetherTier?: number; // 0..5 (Garfio cinético, alcance a distancia y agarre en muro)
+  fluidSealTier?: number; // 0..5 (Sellado bio-químico contra ácido, lava y miasma)
+  combatTier?: number; // 0..5 (Núcleo táctico anti-xeno)
+}
+
+export type CosmeticSlot = 'CAPE' | 'HEADGEAR' | 'AURA' | 'TRAIL';
+export type CosmeticRarity = 'COMÚN' | 'RARO' | 'ÉPICO' | 'MÍTICO' | 'LEGENDARIO';
+
+export type CosmeticId =
+  | 'COS_CAPE_NONE'
+  | 'COS_CAPE_SOLAR_SILK'
+  | 'COS_CAPE_CRYO_BANNER'
+  | 'COS_CAPE_MAGMA_MANTLE'
+  | 'COS_CAPE_PHASE_TENDRILS'
+  | 'COS_CAPE_ABYSSAL_WINGS'
+  | 'COS_CAPE_CHRONO_CLOAK'
+  | 'COS_HEAD_NONE'
+  | 'COS_HEAD_MINER_LAMP'
+  | 'COS_HEAD_ANTENNA_DUAL'
+  | 'COS_HEAD_VALKYRIE_CREST'
+  | 'COS_HEAD_PRISM_HALO'
+  | 'COS_HEAD_VOID_HORNS'
+  | 'COS_HEAD_ARCHITECT_CROWN'
+  | 'COS_AURA_NONE'
+  | 'COS_AURA_SPARK_MOTE'
+  | 'COS_AURA_CRYO_ORBS'
+  | 'COS_AURA_MICRO_DRONE'
+  | 'COS_AURA_BIO_SPORES'
+  | 'COS_AURA_GRAV_RING'
+  | 'COS_AURA_SINGULARITY_EYE'
+  | 'COS_TRAIL_NONE'
+  | 'COS_TRAIL_DUST_GOLD'
+  | 'COS_TRAIL_CRYO_MIST'
+  | 'COS_TRAIL_PLASMA_ARC'
+  | 'COS_TRAIL_MAGMA_DROPS'
+  | 'COS_TRAIL_STARLIGHT';
+
+export interface OperatorCosmetics {
+  cape: CosmeticId;
+  headgear: CosmeticId;
+  aura: CosmeticId;
+  trail: CosmeticId;
+}
+
+export interface CosmeticDef {
+  id: CosmeticId;
+  slot: CosmeticSlot;
+  name: string;
+  rarity: CosmeticRarity;
+  isoCost: number;
+  minDepth: number;
+  color: string;
+  accent: string;
+  physicsNote: string;
+  desc: string;
+}
+
+export interface OperatorProfile {
+  xp: number;
+  level: number;
+  rigUpgrades: RigUpgrades;
+  craftedRelics: RelicId[];
+  equippedRelics: RelicId[];
+  gadgetInventory: Record<GadgetId, number>;
+  equippedBelt: (GadgetId | null)[];
+  ownedCosmetics?: CosmeticId[];
+  equippedCosmetics?: OperatorCosmetics;
+  runs: number;
+  maxDepth: number;
+  blocksDestroyed: number;
+  enemiesEliminated: number;
+  resonanceUses: number;
 }
 
 export interface InfrastructureLevels {
@@ -660,6 +833,11 @@ export interface RunSummary {
   fallImpacts?: number;
   discoveredArtifacts?: ArtifactId[];
   resonanceUsed?: number;
+  elevatorsBuilt?: number[];
+  materialsBanked?: MaterialBag;
+  enemiesKilled?: number;
+  enemiesCrushed?: number;
+  enemyStats?: Partial<Record<EnemySpeciesId, { seen: number; killed: number; crushed: number }>>;
   seed: string;
   mode: GameMode;
   chassis: ChassisId;
@@ -718,9 +896,16 @@ export interface ArchiveSave {
   claimedArtifactMilestones?: string[];
   architectCrownUnlocked?: boolean;
   operatorMastery?: Partial<Record<ChassisId, OperatorMasteryRecord>>;
+  unlockedElevators: number[];
+  corporateKitClaimed?: boolean;
+  seenCinematicIds?: string[];
+  reconstructionsCompleted?: number;
+  operators?: Partial<Record<ChassisId, OperatorProfile>>;
+  discoveredEnemies?: Partial<Record<EnemySpeciesId, { seen: number; killed: number; crushed: number }>>;
 }
 
-export const GRID_COLS = 9;
+export const GRID_COLS = 13;
+export const CENTER_COL = Math.floor(GRID_COLS / 2); // 6
 export const LOGIC_HZ = 60;
 export const DT = 1 / LOGIC_HZ;
 
@@ -736,5 +921,5 @@ export const FALL_SPEED_NORMAL = 18; // cells/s
 export const FALL_SPEED_SLAM = 45; // cells/s (2.5x)
 export const LAST_BREATH_FRAMES = 165; // 2.75s clutch survival window
 export const DASH_COOLDOWN_FRAMES = 84; // 1.4s base
-export const OVERDRIVE_DURATION_FRAMES = 360; // 6.0s
+export const OVERDRIVE_DURATION_FRAMES = 270; // 4.5s
 export const COLOR_SYMBOLS: ColorSymbol[] = ['CIRCLE', 'DIAGONALS', 'CHEVRON', 'CROSS', 'RETICLE'];

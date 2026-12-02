@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { CHASSIS_LIST, STRATA } from '../data/catalog';
 import { ARTIFACTS } from '../data/collectibles';
 import { soundEngine } from '../engine/audio';
+import { getOperatorProfile } from '../storage/archive';
 import { createScarfNodes, stepScarfNodes } from '../engine/fx';
 import {
   getArtifactPodSprite,
@@ -46,7 +47,8 @@ export const CinematicIntro: React.FC<CinematicIntroProps> = ({
   const [whisperIdx, setWhisperIdx] = useState(0);
 
   const activeChassis = CHASSIS_LIST.find((c) => c.id === archive.selectedChassis) || CHASSIS_LIST[0];
-  const rigLevel = Math.max(1, archive.rigLevel || 1);
+  const activeOp = getOperatorProfile(archive, activeChassis.id);
+  const rigLevel = Math.max(1, activeOp.level || 1);
   const collectedCount = (archive.discoveredArtifacts || []).length;
 
   const finishOnce = () => {
@@ -88,15 +90,7 @@ export const CinematicIntro: React.FC<CinematicIntroProps> = ({
   }, []);
 
   useEffect(() => {
-    const rawRig = (archive.rigUpgrades || {}) as Partial<RigUpgrades>;
-    const upgrades: RigUpgrades = {
-      drillTier: rawRig.drillTier ?? 0,
-      thrusterTier: rawRig.thrusterTier ?? 0,
-      tankTier: rawRig.tankTier ?? 0,
-      armorTier: rawRig.armorTier ?? 0,
-      capacitorTier: rawRig.capacitorTier ?? 0,
-      magnetTier: rawRig.magnetTier ?? 0,
-    };
+    const upgrades: RigUpgrades = activeOp.rigUpgrades;
     const scarfNodes = createScarfNodes(0, 0, 7);
 
     const embers = Array.from({ length: 68 }, (_, i) => ({
@@ -133,7 +127,7 @@ export const CinematicIntro: React.FC<CinematicIntroProps> = ({
         const pixelScale = rect.width < 640 ? 2 : 3;
         const W = Math.max(160, Math.ceil(rect.width / pixelScale));
         const H = Math.max(240, Math.ceil(rect.height / pixelScale));
-        if (canvas.width !== W || canvas.height !== H) {
+        if (Math.abs(canvas.width - W) > 1 || Math.abs(canvas.height - H) > 1) {
           canvas.width = W;
           canvas.height = H;
         }

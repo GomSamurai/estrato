@@ -1,9 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { BookOpen, Keyboard, Lock, Shuffle, Smartphone, Volume2, VolumeX } from 'lucide-react';
-import { ArchiveSave, ChassisId, GameMode, KeyBindings, RigUpgrades, TrialId, VisualSettings } from '../types/game';
+import { BookOpen, Keyboard, Lock, Settings, Shuffle, Smartphone, Volume2, VolumeX } from 'lucide-react';
+import { ArchiveSave, ChassisId, GameMode, KeyBindings, MaterialId, RigUpgrades, TrialId, VisualSettings } from '../types/game';
 import { CHASSIS_LIST, STRATA } from '../data/catalog';
 import { GADGETS, RELICS, TRIAL_DEFS } from '../data/crafting';
+import { getReconstructionCost } from '../data/elevators';
 import { soundEngine } from '../engine/audio';
+import { getOperatorProfile } from '../storage/archive';
 import { formatActionKeys } from '../storage/controls';
 import { getExoRigPixelSprite } from '../engine/pixelArt';
 import { renderTitleDiorama } from '../engine/renderer';
@@ -20,26 +22,32 @@ const OperatorPortraitThumb: React.FC<{
   const ref = useRef<HTMLCanvasElement | null>(null);
   useEffect(() => {
     let animId = 0;
-    const render = (now: number) => {
+    let lastDraw = 0;
+    const drawFrame = (f: number) => {
       const c = ref.current;
-      if (c) {
-        const ctx = c.getContext('2d');
-        if (ctx) {
-          ctx.imageSmoothingEnabled = false;
-          ctx.clearRect(0, 0, c.width, c.height);
-          const f = Math.floor((now / 1000) * (selected ? 8 : 5)) & 3;
-          const spr = getExoRigPixelSprite({
-            chassis: chassisId,
-            upgrades,
-            rigLevel,
-            pose: selected ? 'WALK' : 'IDLE',
-            animFrame: f,
-            aimDir: 'DOWN',
-            facing: 1,
-            tintColor: locked ? '#27272A' : undefined,
-          });
-          ctx.drawImage(spr, 0, 0, c.width, c.height);
-        }
+      if (!c) return;
+      const ctx = c.getContext('2d');
+      if (!ctx) return;
+      ctx.imageSmoothingEnabled = false;
+      ctx.clearRect(0, 0, c.width, c.height);
+      const spr = getExoRigPixelSprite({
+        chassis: chassisId,
+        upgrades,
+        rigLevel,
+        pose: selected ? 'WALK' : 'IDLE',
+        animFrame: f,
+        aimDir: 'DOWN',
+        facing: 1,
+        tintColor: locked ? '#27272A' : undefined,
+      });
+      ctx.drawImage(spr, 0, 0, c.width, c.height);
+    };
+    drawFrame(0);
+    if (!selected || locked) return;
+    const render = (now: number) => {
+      if (now - lastDraw >= 100) {
+        lastDraw = now;
+        drawFrame(Math.floor((now / 1000) * 8) & 7);
       }
       animId = requestAnimationFrame(render);
     };
@@ -56,6 +64,7 @@ const OperatorPortraitThumb: React.FC<{
     upgrades.armorTier,
     upgrades.capacitorTier,
     upgrades.magnetTier,
+    upgrades.tetherTier,
   ]);
   return (
     <canvas
@@ -128,19 +137,13 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
   onOpenCharacters,
   onOpenArtifacts,
 }) => {
-  const [controlsModalSection, setControlsModalSection] = useState<'KEYBOARD' | 'MOBILE' | null>(null);
+  const [controlsModalSection, setControlsModalSection] = useState<'KEYBOARD' | 'MOBILE' | 'VISUAL' | null>(null);
   const [showGuide, setShowGuide] = useState(false);
   const activeChassis = CHASSIS_LIST.find((c) => c.id === archive.selectedChassis) || CHASSIS_LIST[0];
   const dioramaRef = useRef<HTMLCanvasElement | null>(null);
-  const rigUpgrades = archive.rigUpgrades || {
-    drillTier: 0,
-    thrusterTier: 0,
-    tankTier: 0,
-    armorTier: 0,
-    capacitorTier: 0,
-    magnetTier: 0,
-  };
-  const rigLevel = Math.max(1, archive.rigLevel || 1);
+  const activeOp = getOperatorProfile(archive, activeChassis.id);
+  const rigUpgrades = activeOp.rigUpgrades;
+  const rigLevel = Math.max(1, activeOp.level || 1);
 
   // Subtle hypnotic subterranean ambience on start menu once audio is unlocked
   useEffect(() => {
@@ -173,7 +176,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
         const rect = canvas.getBoundingClientRect();
         const tw = Math.max(1, Math.floor(rect.width * dpr));
         const th = Math.max(1, Math.floor(rect.height * dpr));
-        if (canvas.width !== tw || canvas.height !== th) {
+        if (Math.abs(canvas.width - tw) > 1 || Math.abs(canvas.height - th) > 1) {
           canvas.width = tw;
           canvas.height = th;
         }
@@ -187,7 +190,8 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
             now / 1000,
             archive.selectedChassis,
             rigUpgrades,
-            rigLevel
+            rigLevel,
+            activeOp.equippedCosmetics
           );
         }
       }
@@ -195,7 +199,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
     };
     animId = requestAnimationFrame(renderLoop);
     return () => cancelAnimationFrame(animId);
-  }, [archive.selectedChassis, rigLevel, rigUpgrades.drillTier, rigUpgrades.thrusterTier, rigUpgrades.tankTier, rigUpgrades.armorTier]);
+  }, [archive.selectedChassis, rigLevel, rigUpgrades.drillTier, rigUpgrades.thrusterTier, rigUpgrades.tankTier, rigUpgrades.armorTier, activeOp.equippedCosmetics]);
 
   const withClick = (fn: () => void) => () => {
     soundEngine.init();
@@ -285,11 +289,11 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
           <button
             type="button"
             onClick={withClick(() => setControlsModalSection('KEYBOARD'))}
-            title="Editor de Teclas y Controles Táctiles"
+            title="Ajustes de sistema, controles, audio y pantalla"
             className="pixel-btn px-2.5 py-1.5 text-[11px] font-pixel text-[#D4D4D8] hover:text-white flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
           >
-            <Keyboard className="w-3.5 h-3.5 text-[#38BDF8]" />
-            <span className="hidden sm:inline">Teclas / Móvil</span>
+            <Settings className="w-3.5 h-3.5 text-[#38BDF8]" />
+            <span className="hidden sm:inline">Ajustes</span>
           </button>
           <button
             onClick={() => {
@@ -366,6 +370,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
               {CHASSIS_LIST.map((ch) => {
                 const unlocked = archive.unlockedChassis.includes(ch.id);
                 const selected = archive.selectedChassis === ch.id;
+                const opProf = getOperatorProfile(archive, ch.id);
                 return (
                   <button
                     key={ch.id}
@@ -375,7 +380,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                       else onOpenCharacters();
                     })}
                     title={unlocked ? `${ch.name} — ${ch.traitTitle}: ${ch.traitDesc}` : `Bloqueado · ${ch.unlockRequirement}`}
-                    className={`min-w-0 p-2 text-left border-2 transition-all cursor-pointer flex items-center gap-2 ${
+                    className={`min-w-0 p-2 text-left border-2 transition-colors cursor-pointer flex items-center gap-2 ${
                       selected
                         ? 'bg-[#1D1820] shadow-[inset_0_2px_0_rgba(255,255,255,0.12),0_3px_0_#08090D]'
                         : unlocked
@@ -386,15 +391,19 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                   >
                     <OperatorPortraitThumb
                       chassisId={ch.id}
-                      upgrades={rigUpgrades}
-                      rigLevel={rigLevel}
+                      upgrades={opProf.rigUpgrades}
+                      rigLevel={opProf.level}
                       selected={selected}
                       locked={!unlocked}
                     />
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center justify-between gap-1">
                         <span className="font-display text-sm font-bold text-white truncate">{ch.callsign}</span>
-                        {!unlocked && <Lock className="w-3 h-3 text-[#71717A] shrink-0" />}
+                        {!unlocked ? (
+                          <Lock className="w-3 h-3 text-[#71717A] shrink-0" />
+                        ) : (
+                          <span className="font-mono text-[9px] text-[#A1A1AA] shrink-0">N{opProf.level}</span>
+                        )}
                       </div>
                       <div className="text-[10px] font-mono truncate" style={{ color: unlocked ? ch.accentColor : '#71717A' }}>
                         {unlocked ? (selected ? 'ACTIVO' : ch.isStarter ? 'INICIAL' : ch.role.split(' ')[0]) : ch.unlockIsoCost ? `${ch.unlockIsoCost} ISO` : 'BLOQ.'}
@@ -439,7 +448,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
             <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-2">
               {(
                 [
-                  ['CAMPAIGN', 'Campaña 3.500m', '7 capítulos · Historia'],
+                  ['CAMPAIGN', 'Campaña 5.000m', '8 capítulos · Historia'],
                   ['ENDLESS', 'Abismo Infinito', 'Escalado continuo'],
                   ['SPRINT_500', 'Sprint 500m', 'Contra el reloj'],
                   ['TRIAL', 'Pruebas Élite', '4 desafíos extremos'],
@@ -556,25 +565,38 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                       </option>
                     ))}
                   </select>
-                  {archive.infra.elevatorUnlock > 0 && (
-                    <select
-                      aria-label="Profundidad inicial"
-                      value={startDepth}
-                      onChange={(e) => {
-                        soundEngine.playUiClick();
-                        onChangeStartDepth(Number(e.target.value));
-                      }}
-                      className="shrink-0 bg-[#12131A] border-2 border-[#2B2D38] px-2.5 py-2 text-sm font-mono text-white focus:outline-none focus:border-[#EE4E34]"
-                    >
-                      {[0, 500, 1000, 1500, 2000, 2500]
-                        .filter((d) => d === 0 || (archive.infra.elevatorUnlock || 0) >= d / 500)
-                        .map((d) => (
-                          <option key={d} value={d}>
-                            {String(d).padStart(4, '0')}m
-                          </option>
-                        ))}
-                    </select>
-                  )}
+                  {(archive.unlockedElevators || []).length > 0 && (() => {
+                    const builtList = [0, ...[...(archive.unlockedElevators || [])].sort((a, b) => a - b)];
+                    const bioDisc = archive.infra?.elevatorUnlock || 0;
+                    return (
+                      <select
+                        aria-label="Punto de inserción"
+                        value={startDepth}
+                        onChange={(e) => {
+                          soundEngine.playUiClick();
+                          onChangeStartDepth(Number(e.target.value));
+                        }}
+                        className="shrink-0 bg-[#12131A] border-2 border-[#2B2D38] px-2.5 py-2 text-xs font-mono text-white focus:outline-none focus:border-[#EE4E34]"
+                      >
+                        {builtList.map((d) => {
+                          const cost = d === 0 ? null : getReconstructionCost(d, bioDisc);
+                          const canAfford =
+                            !cost ||
+                            (archive.isotopes >= cost.isoCost &&
+                              Object.entries(cost.matCost).every(
+                                ([k, n]) => (archive.materials?.[k as MaterialId] || 0) >= (n || 0)
+                              ));
+                          return (
+                            <option key={d} value={d} disabled={!canAfford}>
+                              {d === 0
+                                ? '0000m (Superficie)'
+                                : `${d}m (${cost!.isoCost} ISO${canAfford ? '' : ' · SIN MATS'})`}
+                            </option>
+                          );
+                        })}
+                      </select>
+                    );
+                  })()}
                 </div>
               </div>
             )}
@@ -618,11 +640,11 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
           {mode !== 'DUEL' && (
             <div className="pixel-panel p-3 flex flex-wrap items-center justify-between gap-3 text-xs bg-[#12131A]">
               <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                <span className="font-pixel text-[9px] text-[#8E92A4] mr-1">RELIQUIAS:</span>
-                {(archive.equippedRelics || []).length === 0 ? (
+                <span className="font-pixel text-[9px] text-[#8E92A4] mr-1">RELIQUIAS ({activeChassis.callsign.toUpperCase()}):</span>
+                {activeOp.equippedRelics.length === 0 ? (
                   <span className="text-[#52525B] font-mono text-[11px]">Ninguna</span>
                 ) : (
-                  (archive.equippedRelics || []).map((rid) => {
+                  activeOp.equippedRelics.map((rid) => {
                     const rel = RELICS.find((r) => r.id === rid);
                     return (
                       <span
@@ -639,7 +661,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
               <div className="flex items-center gap-1.5 shrink-0 font-mono text-[10px]">
                 <span className="font-pixel text-[9px] text-[#8E92A4]">CINTURÓN:</span>
                 {[0, 1, 2].map((slot) => {
-                  const gid = archive.equippedBelt?.[slot] ?? null;
+                  const gid = activeOp.equippedBelt?.[slot] ?? null;
                   const g = gid ? GADGETS.find((x) => x.id === gid) : null;
                   return (
                     <span
@@ -679,7 +701,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
           {/* Living Subterranean Pixel Diorama */}
           <div className="pixel-panel p-2">
             <div className="relative w-full h-[210px] bg-[#0B0C10] border border-[#2B2D38] overflow-hidden">
-              <canvas ref={dioramaRef} className="w-full h-full block pixel-canvas" />
+              <canvas ref={dioramaRef} className="absolute inset-0 w-full h-full block pixel-canvas" />
             </div>
           </div>
 
@@ -730,6 +752,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                   'LB / RB',
                 ],
                 ['Impulso / Freno Aéreo', formatActionKeys(keyBindings, 'dash'), 'X / Cuadrado'],
+                ['Garfio Cinético / Escalada', `${formatActionKeys(keyBindings, 'tether')} / Shift+Clic · W en muro`, 'Y / Stick ↑'],
                 ['Overdrive Sísmico', formatActionKeys(keyBindings, 'overdrive'), 'LT / L2'],
                 ['Slam (Caída ×2,5)', `${formatActionKeys(keyBindings, 'slam')} (Mant.)`, 'RT / R2'],
                 ['Detonación Forzada', formatActionKeys(keyBindings, 'detonate'), 'B / Círculo'],

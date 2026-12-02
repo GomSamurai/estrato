@@ -2,7 +2,7 @@
 // Handles rigid-body rock shards, Noita-style cellular pixels, magnetic isotope shards,
 // Verlet thermal scarf physics, action trails, parry slashes, and pixel floating callouts.
 
-import { AimDir, Cell, ChassisId, DT, GRID_COLS, RigPose } from '../types/game';
+import { AimDir, Cell, CENTER_COL, ChassisId, CosmeticId, DT, GRID_COLS, OperatorCosmetics, RigPose } from '../types/game';
 
 export interface DebrisShard {
   x: number;
@@ -24,14 +24,18 @@ export interface DebrisShard {
 
 export type CellularKind =
   | 'SAND'
+  | 'ROCK_DUST'
   | 'EMBER'
   | 'SMOKE'
   | 'CRYO'
   | 'STEAM'
   | 'LAVA_DROP'
+  | 'MOLTEN_SLAG'
   | 'SPARK'
   | 'ACID'
   | 'TOXIC'
+  | 'ASH'
+  | 'SHARD_GLINT'
   | 'VOID_SPARK';
 
 export interface FxLight {
@@ -149,9 +153,9 @@ export interface ScarfNode {
   oldY: number;
 }
 
-const MAX_CELLULAR_PIXELS = 240;
-const MAX_DEBRIS_SHARDS = 120;
-const MAX_FX_LIGHTS = 36;
+const MAX_CELLULAR_PIXELS = 520;
+const MAX_DEBRIS_SHARDS = 160;
+const MAX_FX_LIGHTS = 48;
 
 function hexToRgb(hex: string): [number, number, number] {
   const clean = hex.replace('#', '');
@@ -180,13 +184,32 @@ export function createScarfNodes(anchorX: number, anchorY: number, count = 6): S
   return nodes;
 }
 
-export function getAccessoryPhysicsProfile(chassis?: ChassisId): {
+export function getAccessoryPhysicsProfile(
+  chassis?: ChassisId,
+  capeId?: CosmeticId
+): {
   damping: number;
   gravity: number;
   segLen: number;
   flutter: number;
   updraftScale: number;
 } {
+  switch (capeId) {
+    case 'COS_CAPE_SOLAR_SILK':
+      return { damping: 0.89, gravity: 0.0068, segLen: 0.16, flutter: 0.0082, updraftScale: 1.35 };
+    case 'COS_CAPE_CRYO_BANNER':
+      return { damping: 0.86, gravity: 0.0095, segLen: 0.155, flutter: 0.0062, updraftScale: 1.18 };
+    case 'COS_CAPE_MAGMA_MANTLE':
+      return { damping: 0.80, gravity: 0.0175, segLen: 0.145, flutter: 0.0025, updraftScale: 0.72 };
+    case 'COS_CAPE_PHASE_TENDRILS':
+      return { damping: 0.90, gravity: 0.0042, segLen: 0.165, flutter: 0.0085, updraftScale: 1.45 };
+    case 'COS_CAPE_ABYSSAL_WINGS':
+      return { damping: 0.88, gravity: 0.0062, segLen: 0.15, flutter: 0.0075, updraftScale: 1.4 };
+    case 'COS_CAPE_CHRONO_CLOAK':
+      return { damping: 0.87, gravity: 0.008, segLen: 0.17, flutter: 0.0065, updraftScale: 1.25 };
+    default:
+      break;
+  }
   switch (chassis) {
     case 'MKI_BRISA':
       return { damping: 0.87, gravity: 0.0085, segLen: 0.15, flutter: 0.007, updraftScale: 1.25 };
@@ -216,7 +239,8 @@ export function stepScarfNodes(
   vy: number,
   windPhase: number,
   isDashing = false,
-  chassis?: ChassisId
+  chassis?: ChassisId,
+  capeId?: CosmeticId
 ): void {
   if (nodes.length === 0) return;
 
@@ -225,7 +249,7 @@ export function stepScarfNodes(
   nodes[0].oldX = anchorX;
   nodes[0].oldY = anchorY;
 
-  const prof = getAccessoryPhysicsProfile(chassis);
+  const prof = getAccessoryPhysicsProfile(chassis, capeId);
   const damping = prof.damping;
   const gravity = prof.gravity;
   const updraft = vy > 2 ? -Math.min(0.04, vy * 0.0022 * prof.updraftScale) : 0;
@@ -280,6 +304,7 @@ export interface FxUpdateContext {
   isDashing: boolean;
   frameCount: number;
   chassis?: ChassisId;
+  cosmetics?: OperatorCosmetics;
   magnetBonus?: number;
   onCollectIsotope: (amount: number, orbX: number, orbY: number) => void;
 }
@@ -296,7 +321,12 @@ export class FxWorld {
   public floatingTexts: FloatingText[] = [];
   public lights: FxLight[] = [];
   public shaftCables: Map<number, ShaftCable> = new Map();
-  public scarf: ScarfNode[] = createScarfNodes(4.5, 4.42, 6);
+  public scarf: ScarfNode[] = createScarfNodes(CENTER_COL + 0.5, 4.42, 6);
+  private settledSubgrid: Set<number> = new Set();
+
+  private subCellKey(r4: number, c4: number): number {
+    return r4 * 64 + c4;
+  }
 
   public resetScarf(px: number, py: number, facing: -1 | 1): void {
     this.scarf = createScarfNodes(px + 0.5 - facing * 0.14, py - 0.58, 6);
@@ -380,9 +410,50 @@ export class FxWorld {
         Math.sin(ang) * spd - (kind === 'EMBER' ? 0.035 : 0.015),
         kind,
         color,
-        kind === 'SPARK' ? 1 : 1.5,
-        kind === 'SAND' ? 48 + Math.floor(Math.random() * 26) : 26 + Math.floor(Math.random() * 22)
+        kind === 'SPARK' || kind === 'SHARD_GLINT' ? 1.15 : 1.5,
+        kind === 'SAND' || kind === 'ROCK_DUST'
+          ? 75 + Math.floor(Math.random() * 45)
+          : kind === 'ASH'
+            ? 50 + Math.floor(Math.random() * 35)
+            : 28 + Math.floor(Math.random() * 24)
       );
+    }
+  }
+
+  public spawnBlockShatter(r: number, c: number, color: string, kind: string, chainMult = 1): void {
+    const cx = c + 0.5;
+    const cy = r + 0.5;
+    const isCrystal = kind === 'CRYSTAL' || kind === 'PRISM_CORE' || kind === 'GEODE';
+    const isMolten = kind === 'MAGMA_NODE' || kind === 'PYRITE_CHARGE' || kind === 'SLAG' || kind === 'BEDROCK';
+    const isCryo = kind === 'CRYO_VENT' || kind === 'CRYO_SLAG';
+    const isAcid = kind === 'ACID_VAT' || kind === 'BIO_SPORE';
+
+    this.spawnDebrisBurst(cx, cy, color, Math.min(14, 5 + chainMult * 2), 1 + chainMult * 0.12);
+    this.spawnCellularBurst(cx, cy, 'ROCK_DUST', color, isMolten ? 10 : 7, 0.11);
+
+    if (isCrystal) {
+      this.spawnCellularBurst(cx, cy, 'SHARD_GLINT', '#F8FAFC', 8, 0.15);
+    } else if (isMolten) {
+      this.spawnCellularBurst(cx, cy, 'MOLTEN_SLAG', '#FB923C', 6, 0.1);
+      this.spawnCellularBurst(cx, cy, 'ASH', '#78716C', 5, 0.05);
+    } else if (isCryo) {
+      this.spawnCellularBurst(cx, cy, 'CRYO', '#A5F3FC', 10, 0.11);
+    } else if (isAcid) {
+      this.spawnCellularBurst(cx, cy, 'ACID', '#4ADE80', 8, 0.12);
+    } else if (kind === 'PHASE' || kind === 'GRAV_WELL') {
+      this.spawnCellularBurst(cx, cy, 'VOID_SPARK', '#C084FC', 8, 0.12);
+    }
+    if (chainMult >= 2 || isCrystal || kind === 'BEDROCK') {
+      this.spawnLight(cx, cy, 2.2, color, 12, 0.36);
+    }
+  }
+
+  public spawnMeltDrip(r: number, c: number, color: string): void {
+    const x = c + 0.18 + Math.random() * 0.64;
+    const y = r + 0.3 + Math.random() * 0.55;
+    this.spawnCellularPixel(x, y, (Math.random() - 0.5) * 0.03, 0.03 + Math.random() * 0.04, 'MOLTEN_SLAG', color, 1.4, 34);
+    if (Math.random() < 0.45) {
+      this.spawnCellularPixel(x, r + 0.25, (Math.random() - 0.5) * 0.025, -0.02, 'ASH', '#D6D3D1', 1.2, 30);
     }
   }
 
@@ -873,9 +944,10 @@ export class FxWorld {
 
   public update(ctx: FxUpdateContext): void {
     // 1. Update Character Verlet Accessory
-    const isPonytail = ctx.chassis === 'MKI_BRISA';
+    const isPonytail = ctx.chassis === 'MKI_BRISA' && (!ctx.cosmetics?.cape || ctx.cosmetics.cape === 'COS_CAPE_NONE');
     const anchorX = ctx.px + 0.5 - ctx.facing * (isPonytail ? 0.18 : 0.14);
     const anchorY = ctx.py - (isPonytail ? 0.68 : 0.58);
+    const eqCape = ctx.cosmetics?.cape;
     stepScarfNodes(
       this.scarf,
       anchorX,
@@ -885,18 +957,43 @@ export class FxWorld {
       ctx.vy,
       ctx.frameCount * DT,
       ctx.isDashing,
-      ctx.chassis
+      ctx.chassis,
+      eqCape
     );
 
-    // Subtle character-specific signature micro-sparks while moving/falling
+    // Subtle character-specific signature micro-sparks & custom cosmetic physics trails
     const tail = this.scarf[this.scarf.length - 1];
+    const movingFast = Math.abs(ctx.vx) > 0.8 || Math.abs(ctx.vy) > 2.2 || ctx.isDashing;
     if (tail && (Math.abs(ctx.vx) > 2 || Math.abs(ctx.vy) > 4 || ctx.isDashing)) {
-      if (ctx.chassis === 'MKVII_PIRO' && ctx.frameCount % 5 === 0) {
+      if ((eqCape === 'COS_CAPE_MAGMA_MANTLE' || (!eqCape || eqCape === 'COS_CAPE_NONE') && ctx.chassis === 'MKVII_PIRO') && ctx.frameCount % 5 === 0) {
         this.spawnCellularPixel(tail.x, tail.y, (Math.random() - 0.5) * 0.02, -0.02, 'EMBER', '#FB923C', 1.1, 14);
+      } else if (eqCape === 'COS_CAPE_SOLAR_SILK' && ctx.frameCount % 5 === 0) {
+        this.spawnCellularPixel(tail.x, tail.y, (Math.random() - 0.5) * 0.02, -0.015, 'SHARD_GLINT', '#FACC15', 1.1, 13);
+      } else if (eqCape === 'COS_CAPE_CRYO_BANNER' && ctx.frameCount % 5 === 0) {
+        this.spawnCellularPixel(tail.x, tail.y, (Math.random() - 0.5) * 0.02, 0.01, 'CRYO', '#7DD3FC', 1.1, 14);
+      } else if (eqCape === 'COS_CAPE_CHRONO_CLOAK' && ctx.frameCount % 4 === 0) {
+        this.spawnCellularPixel(tail.x, tail.y, (Math.random() - 0.5) * 0.025, -0.01, 'SHARD_GLINT', '#FFFFFF', 1.2, 16);
       } else if (ctx.chassis === 'MKI_BRISA' && ctx.frameCount % 6 === 0) {
         this.spawnCellularPixel(ctx.px + 0.5, ctx.py - 0.1, -ctx.vx * 0.01, -0.012, 'STEAM', '#99F6E4', 1.0, 11);
       } else if (ctx.chassis === 'MKVI_QUANTUM' && ctx.frameCount % 6 === 0) {
         this.spawnCellularPixel(tail.x, tail.y, (Math.random() - 0.5) * 0.025, 0, 'SPARK', '#67E8F9', 1.1, 12);
+      }
+    }
+
+    const eqTrail = ctx.cosmetics?.trail;
+    if (eqTrail && eqTrail !== 'COS_TRAIL_NONE' && (movingFast || ctx.frameCount % 10 === 0)) {
+      const feetX = ctx.px + 0.5 + (Math.random() - 0.5) * 0.25;
+      const feetY = ctx.py - 0.12;
+      if (eqTrail === 'COS_TRAIL_DUST_GOLD' && ctx.frameCount % 3 === 0) {
+        this.spawnCellularPixel(feetX, feetY, -ctx.vx * 0.015, -0.015, 'SAND', ctx.frameCount % 6 === 0 ? '#FACC15' : '#FEF08A', 1.4, 18);
+      } else if (eqTrail === 'COS_TRAIL_CRYO_MIST' && ctx.frameCount % 3 === 0) {
+        this.spawnCellularPixel(feetX, feetY - 0.15, (Math.random() - 0.5) * 0.025, -0.018, 'CRYO', '#67E8F9', 1.4, 20);
+      } else if (eqTrail === 'COS_TRAIL_MAGMA_DROPS' && ctx.frameCount % 4 === 0) {
+        this.spawnCellularPixel(feetX, feetY, (Math.random() - 0.5) * 0.03, 0.02, 'LAVA_DROP', '#FB923C', 1.4, 20);
+      } else if (eqTrail === 'COS_TRAIL_PLASMA_ARC' && ctx.frameCount % 3 === 0) {
+        this.spawnCellularPixel(feetX, ctx.py - 0.45, -ctx.vx * 0.02, (Math.random() - 0.5) * 0.025, 'SPARK', ctx.frameCount % 2 === 0 ? '#38BDF8' : '#C084FC', 1.3, 14);
+      } else if (eqTrail === 'COS_TRAIL_STARLIGHT' && ctx.frameCount % 3 === 0) {
+        this.spawnCellularPixel(feetX, ctx.py - 0.35, (Math.random() - 0.5) * 0.02, -0.01, 'VOID_SPARK', ctx.frameCount % 2 === 0 ? '#FFFFFF' : '#FACC15', 1.5, 22);
       }
     }
 
@@ -937,7 +1034,27 @@ export class FxWorld {
       if (p.life <= 0) this.debris.splice(i, 1);
     }
 
-    // 4. Step Noita-Style Cellular Pixels + Player Wake + Spark Collision Bounces
+    // 4. Step Noita-Style 4x4 Sub-Grid Cellular Automata + Fluid Flow + Wake Disruption
+    this.settledSubgrid.clear();
+    const gridSubCols = GRID_COLS * 4;
+    const isWorldSolidAtSub = (r4: number, c4: number): boolean => {
+      if (c4 < 0 || c4 >= gridSubCols) return true;
+      const wc = Math.floor(c4 / 4);
+      const wr = Math.floor(r4 / 4);
+      if (wr < ctx.minPrunedRow) return false;
+      const hit = ctx.getCell(wr, wc);
+      return Boolean(hit && hit.state !== 'EMPTY' && hit.kind !== 'OXYGEN');
+    };
+
+    for (let i = 0; i < this.cellular.length; i++) {
+      const pt = this.cellular[i];
+      if ((pt.kind === 'SAND' || pt.kind === 'ROCK_DUST') && pt.settled) {
+        const c4 = Math.max(0, Math.min(gridSubCols - 1, Math.floor(pt.gx * 4)));
+        const r4 = Math.floor(pt.gy * 4);
+        this.settledSubgrid.add(this.subCellKey(r4, c4));
+      }
+    }
+
     const wakeX = ctx.px + 0.5;
     const wakeY = ctx.py - 0.45;
     const wakeSpeed = Math.hypot(ctx.vx, ctx.vy);
@@ -952,7 +1069,16 @@ export class FxWorld {
         continue;
       }
 
-      if (hasWake && (pt.kind === 'SMOKE' || pt.kind === 'STEAM' || pt.kind === 'EMBER' || pt.kind === 'CRYO' || pt.kind === 'TOXIC' || (pt.kind === 'SAND' && !pt.settled))) {
+      if (
+        hasWake &&
+        (pt.kind === 'SMOKE' ||
+          pt.kind === 'STEAM' ||
+          pt.kind === 'EMBER' ||
+          pt.kind === 'CRYO' ||
+          pt.kind === 'TOXIC' ||
+          pt.kind === 'ASH' ||
+          ((pt.kind === 'SAND' || pt.kind === 'ROCK_DUST') && !pt.settled))
+      ) {
         const wdx = pt.gx - wakeX;
         const wdy = pt.gy - wakeY;
         const wd = Math.hypot(wdx, wdy);
@@ -963,43 +1089,71 @@ export class FxWorld {
         }
       }
 
-      if (pt.kind === 'SAND') {
-        if (!pt.settled) {
-          pt.vy = Math.min(0.18, pt.vy + 0.009);
-          const nx = pt.gx + pt.vx;
-          const ny = pt.gy + pt.vy;
-          const col = Math.floor(nx);
-          const row = Math.floor(ny);
-          if (col < 0 || col >= GRID_COLS) {
-            pt.vx = -pt.vx * 0.5;
-          } else {
-            const hit = ctx.getCell(row, col);
-            if (hit.state !== 'EMPTY' && hit.kind !== 'OXYGEN') {
-              const dirTry = Math.random() < 0.5 ? -1 : 1;
-              if (col + dirTry >= 0 && col + dirTry < GRID_COLS && ctx.getCell(row, col + dirTry).state === 'EMPTY') {
-                pt.gx += dirTry * 0.08;
-                pt.vx *= 0.6;
-              } else if (
-                col - dirTry >= 0 &&
-                col - dirTry < GRID_COLS &&
-                ctx.getCell(row, col - dirTry).state === 'EMPTY'
-              ) {
-                pt.gx -= dirTry * 0.08;
-                pt.vx *= 0.6;
-              } else {
-                pt.gy = row - 0.03;
-                pt.vx = 0;
-                pt.vy = 0;
-                pt.settled = true;
-              }
-            } else {
-              pt.gx = nx;
-              pt.gy = ny;
-              pt.vx *= 0.94;
+      if (pt.kind === 'SAND' || pt.kind === 'ROCK_DUST') {
+        const curC4 = Math.max(0, Math.min(gridSubCols - 1, Math.floor(pt.gx * 4)));
+        const curR4 = Math.floor(pt.gy * 4);
+        if (pt.settled) {
+          // Un-settle when supporting block or underlying sand pile is drilled away!
+          const belowOccupied =
+            isWorldSolidAtSub(curR4 + 1, curC4) ||
+            this.settledSubgrid.has(this.subCellKey(curR4 + 1, curC4));
+          if (!belowOccupied) {
+            this.settledSubgrid.delete(this.subCellKey(curR4, curC4));
+            pt.settled = false;
+            pt.vy = 0.04;
+          }
+          continue;
+        }
+
+        pt.vy = Math.min(0.2, pt.vy + 0.01);
+        const nx = Math.max(0.05, Math.min(GRID_COLS - 0.05, pt.gx + pt.vx));
+        const ny = pt.gy + pt.vy;
+        const targetC4 = Math.max(0, Math.min(gridSubCols - 1, Math.floor(nx * 4)));
+        const targetR4 = Math.floor(ny * 4);
+        const blocked =
+          isWorldSolidAtSub(targetR4, targetC4) ||
+          this.settledSubgrid.has(this.subCellKey(targetR4, targetC4));
+
+        if (blocked) {
+          // Try sliding diagonally down along slopes (angle of repose!)
+          const d1 = (curR4 + curC4 + pt.life) % 2 === 0 ? 1 : -1;
+          let slid = false;
+          for (const d of [d1, -d1]) {
+            const sc4 = curC4 + d;
+            const sr4 = curR4 + 1;
+            if (
+              sc4 >= 0 &&
+              sc4 < gridSubCols &&
+              !isWorldSolidAtSub(curR4, sc4) &&
+              !isWorldSolidAtSub(sr4, sc4) &&
+              !this.settledSubgrid.has(this.subCellKey(sr4, sc4))
+            ) {
+              pt.gx = (sc4 + 0.5) * 0.25;
+              pt.gy = (sr4 + 0.5) * 0.25;
+              pt.vx = d * 0.03;
+              pt.vy *= 0.45;
+              slid = true;
+              break;
             }
           }
+          if (!slid) {
+            // Find highest open sub-cell right at curC4 above target
+            const settleR4 = isWorldSolidAtSub(curR4, curC4) || this.settledSubgrid.has(this.subCellKey(curR4, curC4))
+              ? curR4 - 1
+              : curR4;
+            pt.gx = (curC4 + 0.5) * 0.25;
+            pt.gy = (settleR4 + 0.5) * 0.25;
+            pt.vx = 0;
+            pt.vy = 0;
+            pt.settled = true;
+            this.settledSubgrid.add(this.subCellKey(settleR4, curC4));
+          }
+        } else {
+          pt.gx = nx;
+          pt.gy = ny;
+          pt.vx *= 0.92;
         }
-      } else if (pt.kind === 'LAVA_DROP') {
+      } else if (pt.kind === 'LAVA_DROP' || pt.kind === 'MOLTEN_SLAG') {
         pt.vy = Math.min(0.22, pt.vy + 0.012);
         const nx = pt.gx + pt.vx;
         const ny = pt.gy + pt.vy;
@@ -1007,24 +1161,59 @@ export class FxWorld {
         const row = Math.floor(ny);
         const hit = col >= 0 && col < GRID_COLS ? ctx.getCell(row, col) : null;
         if (hit && hit.state !== 'EMPTY' && hit.kind !== 'OXYGEN') {
-          // Splash into glowing SPARK pixels on landing
-          for (let s = 0; s < 3; s++) {
-            this.spawnCellularPixel(
-              nx,
-              row - 0.05,
-              (Math.random() - 0.5) * 0.08,
-              -0.04 - Math.random() * 0.04,
-              'SPARK',
-              pt.color,
-              1.1,
-              14
-            );
+          if (hit.kind === 'CRYO_VENT' || hit.kind === 'CRYO_SLAG') {
+            this.spawnCellularBurst(nx, row - 0.08, 'STEAM', '#E0F2FE', 3, 0.07);
+            this.spawnCellularPixel(nx, row - 0.04, 0, 0, 'ROCK_DUST', '#334155', 1.4, 60);
+            this.cellular.splice(i, 1);
+            continue;
           }
-          this.cellular.splice(i, 1);
-          continue;
+          // Spread briefly across flat surface or splash glowing ember/spark
+          const slideDir = Math.random() < 0.5 ? -1 : 1;
+          if (pt.kind === 'MOLTEN_SLAG' && col + slideDir >= 0 && col + slideDir < GRID_COLS && ctx.getCell(Math.floor(pt.gy), col + slideDir).state === 'EMPTY' && pt.life < pt.maxLife - 8) {
+            pt.gx += slideDir * 0.055;
+            pt.gy = row - 0.05;
+            pt.vy = 0;
+          } else {
+            for (let s = 0; s < 2; s++) {
+              this.spawnCellularPixel(
+                nx,
+                row - 0.05,
+                (Math.random() - 0.5) * 0.08,
+                -0.04 - Math.random() * 0.04,
+                'SPARK',
+                pt.color,
+                1.1,
+                14
+              );
+            }
+            this.cellular.splice(i, 1);
+            continue;
+          }
         } else {
           pt.gx = nx;
           pt.gy = ny;
+        }
+      } else if (pt.kind === 'ASH') {
+        pt.gx += pt.vx + Math.sin(pt.life * 0.18 + pt.gy) * 0.009;
+        pt.gy += pt.vy + 0.008;
+        pt.vx *= 0.96;
+      } else if (pt.kind === 'SHARD_GLINT') {
+        pt.vy += 0.009;
+        const nx = pt.gx + pt.vx;
+        const ny = pt.gy + pt.vy;
+        const col = Math.floor(nx);
+        const row = Math.floor(ny);
+        if (col < 0 || col >= GRID_COLS) {
+          pt.vx = -pt.vx * 0.7;
+        } else {
+          const hit = ctx.getCell(row, col);
+          if (hit.state !== 'EMPTY' && hit.kind !== 'OXYGEN') {
+            pt.vy = -Math.abs(pt.vy) * 0.65;
+            pt.vx *= 0.8;
+          } else {
+            pt.gx = nx;
+            pt.gy = ny;
+          }
         }
       } else if (pt.kind === 'EMBER' || pt.kind === 'SPARK') {
         pt.vx += (Math.random() - 0.5) * (pt.kind === 'EMBER' ? 0.007 : 0.004);
@@ -1068,20 +1257,27 @@ export class FxWorld {
         const row = Math.floor(ny);
         const hit = col >= 0 && col < GRID_COLS ? ctx.getCell(row, col) : null;
         if (hit && hit.state !== 'EMPTY' && hit.kind !== 'OXYGEN') {
-          for (let s = 0; s < 2; s++) {
-            this.spawnCellularPixel(
-              nx,
-              row - 0.06,
-              (Math.random() - 0.5) * 0.06,
-              -0.03 - Math.random() * 0.03,
-              'TOXIC',
-              '#86EFAC',
-              1.1,
-              16
-            );
+          const flowDir = (col + pt.life) % 2 === 0 ? 1 : -1;
+          if (pt.life < pt.maxLife - 6 && col + flowDir >= 0 && col + flowDir < GRID_COLS && ctx.getCell(Math.floor(pt.gy), col + flowDir).state === 'EMPTY') {
+            pt.gx += flowDir * 0.065;
+            pt.gy = row - 0.05;
+            pt.vy = 0;
+          } else {
+            for (let s = 0; s < 2; s++) {
+              this.spawnCellularPixel(
+                nx,
+                row - 0.06,
+                (Math.random() - 0.5) * 0.06,
+                -0.03 - Math.random() * 0.03,
+                'TOXIC',
+                '#86EFAC',
+                1.1,
+                16
+              );
+            }
+            this.cellular.splice(i, 1);
+            continue;
           }
-          this.cellular.splice(i, 1);
-          continue;
         } else {
           pt.gx = nx;
           pt.gy = ny;

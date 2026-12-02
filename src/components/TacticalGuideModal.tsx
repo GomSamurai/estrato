@@ -244,7 +244,7 @@ const GuideDioramaCanvas: React.FC<{ tab: GuideTab }> = ({ tab }) => {
             ctx.drawImage(rigDrill, 82 + Math.min(2, phase) * 14, 28, 36, 36);
             drawPixelLabel(ctx, '1. UNE 4+ O PRISMA', 110, 118, '#F97316', 9);
             drawPixelLabel(ctx, '2. RECOGE O₂ Y BOTÍN', 322, 118, '#38BDF8', 9);
-            drawPixelLabel(ctx, 'META CAMPAÑA: GUARDIANES HASTA 3.500m', w / 2, 139, '#E4E4E7', 9);
+            drawPixelLabel(ctx, 'META CAMPAÑA: GUARDIANES HASTA 5.000m', w / 2, 139, '#E4E4E7', 9);
           } else if (tab === 'HUD_UI') {
             drawPixelLabel(ctx, 'ELEMENTOS PRINCIPALES DE PANTALLA (HUD)', w / 2, 15, '#38BDF8', 10);
             ctx.fillStyle = '#12131A';
@@ -576,14 +576,13 @@ export const TacticalGuideModal: React.FC<TacticalGuideModalProps> = ({
                 <div className="p-3 bg-[#0E1017] border border-[#F97316]/40">
                   <div className="font-pixel text-[9px] text-[#F97316]">OBJETIVO DEL DESCENSO</div>
                   <p className="mt-1">
-                    Excava verticalmente a través de 7 estratos hasta los 3.500 m. Cada 500 m te espera un{' '}
-                    <strong className="text-white">Guardián mecánico</strong> y las transmisiones del Pozo 09 revelan la conspiración de HELIOS.
+                    Excava verticalmente a través de 8 estratos hasta Cámara Cero (5.000 m). Superarás <strong className="text-white">7 Guardianes mecánicos</strong> mientras descifras la conspiración de HELIOS y resuelves <strong className="text-white">cámaras puzzle de permuta</strong> (+4 ISO).
                   </p>
                 </div>
                 <div className="p-3 bg-[#0E1017] border border-[#38BDF8]/40">
-                  <div className="font-pixel text-[9px] text-[#38BDF8]">QUÍMICA DE CADENAS (4+)</div>
+                  <div className="font-pixel text-[9px] text-[#38BDF8]">ASCENSORES OCULTOS Y BIO-IMPRESIÓN</div>
                   <p className="mt-1">
-                    Permuta bloques para unir <strong className="text-white">4+ del mismo color</strong> (o con un Prisma Cromático) e iniciar ignición. Detonar cadenas ×2/×3/×4+ regenera oxígeno y recarga habilidades.
+                    A 350m usarás el kit inicial corporativo; entre 850m y 4.600m deberás detectar y excavar compuertas ocultas en los muros laterales para ensamblar ascensores in situ, guardar el 100% del botín y costear reconstrucciones somáticas al morir.
                   </p>
                 </div>
                 <div className="p-3 bg-[#0E1017] border border-[#FACC15]/40">
@@ -593,9 +592,15 @@ export const TacticalGuideModal: React.FC<TacticalGuideModalProps> = ({
                   </p>
                 </div>
                 <div className="p-3 bg-[#0E1017] border border-[#A3E635]/40">
-                  <div className="font-pixel text-[9px] text-[#A3E635]">DIRECTOR DINÁMICO Y BIFURCACIONES</div>
+                  <div className="font-pixel text-[9px] text-[#A3E635]">DIRECTOR DINÁMICO Y OPERADORES</div>
                   <p className="mt-1">
-                    El Director de Campaña reacciona a tu partida: libera bolsas de O₂ si estás al borde de la asfixia o invoca vetas de Prisma y Mena Acorazada si mantienes Estilo S/SS/SSS.
+                    Cada piloto posee <strong className="text-white">nivel, Hardware (7 pistas), reliquias y artilugios independientes</strong>. El Director reacciona a tu Estilo S–SSS o escasez de O₂ ajustando el riesgo del pozo.
+                  </p>
+                </div>
+                <div className="p-3 bg-[#0E1017] border border-[#FB7185]/40">
+                  <div className="font-pixel text-[9px] text-[#FB7185]">FLUIDOS CELULARES Y HOSTILES (IQ I–IV)</div>
+                  <p className="mt-1">
+                    Agua, Ácido corrosivo, Magma, Crio y Miasma tóxico fluyen píxel a píxel e interactúan (Agua+Magma=Escoria). 8 especies hostiles cazan, evaden derrumbes o tienden trampas según su <strong className="text-white">tier de IQ</strong>.
                   </p>
                 </div>
               </div>
@@ -620,8 +625,8 @@ export const TacticalGuideModal: React.FC<TacticalGuideModalProps> = ({
                 <div className="p-3 bg-[#0E1017] border border-[#A3E635]/40">
                   <div className="font-pixel text-[9px] text-[#A3E635]">◈ TÁCTICA [G] Y CINTURÓN [1-3]</div>
                   <p className="mt-1">
-                    Habilidad activa de recarga rápida (◈) y hasta 3 artilugios consumibles equipados en el Hangar.{' '}
-                    <strong className="text-white">Toca cualquier botón aunque esté cargando o pulsa [?]</strong> para ver su efecto en vivo.
+                    Habilidad activa de precisión (◈) —solo recarga a ritmo completo mientras te mueves, perforas o permutas— y hasta 3 artilugios consumibles del Hangar.{' '}
+                    <strong className="text-white">Pulsa [?] en el HUD</strong> para ver el efecto de tus habilidades sobre la pantalla sin interrumpir la partida.
                   </p>
                 </div>
                 <div className="p-3 bg-[#0E1017] border border-[#F97316]/40">
@@ -631,6 +636,10 @@ export const TacticalGuideModal: React.FC<TacticalGuideModalProps> = ({
                 <div className="p-3 bg-[#0E1017] border border-[#FB7185]/40">
                   <div className="font-pixel text-[9px] text-[#FB7185]">ALERTA ⚠️ SUPERIOR Y BALIZA DE RÉCORD</div>
                   <p className="mt-1">El borde rojo parpadea cuando una columna suelta está a punto de caer sobre tu cabeza. La línea dorada marca tu mejor profundidad.</p>
+                </div>
+                <div className="p-3 bg-[#0E1017] border border-[#38BDF8]/40">
+                  <div className="font-pixel text-[9px] text-[#38BDF8]">⛓ GARFIO CINÉTICO Y PITONES</div>
+                  <p className="mt-1">Ancla solo en roca consistente (grava, esponja, gas y ácido fallan). Permite escalar repisas, atraer cápsulas O₂ o extraer el bloque bajo tus pies a un hueco seguro sin catapultarte.</p>
                 </div>
               </div>
             </div>
@@ -656,24 +665,28 @@ export const TacticalGuideModal: React.FC<TacticalGuideModalProps> = ({
                     <div className="font-pixel text-[9px] text-[#A3E635]">DOBLE TOQUE / DASH</div>
                     <p className="mt-1">Pulsa dos veces rápido a izquierda o derecha en aire para carrera continua o usa el botón DASH.</p>
                   </div>
+                  <div className="p-3 bg-[#0E1017] border border-[#38BDF8]/40">
+                    <div className="font-pixel text-[9px] text-[#38BDF8]">⛓ GARFIO GESTUAL Y ESCALADA</div>
+                    <p className="mt-1">Mantén pulsado (0,3s) sobre cualquier bloque/enemigo o pulsa ⛓ GARFIO + toque para lanzar el garfio. Desliza ↑ y mantén junto a un muro para escalar con pitones; desliza ←/→ y mantén para caminar.</p>
+                  </div>
                 </div>
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-[11px]">
                   <div className="p-3 bg-[#0E1017] border border-[#232530]">
-                    <div className="font-pixel text-[9px] text-[#38BDF8]">MOVIMIENTO Y ESCALADA</div>
-                    <p className="mt-1">Pulsa A / D o Flechas. Toca pared + bloque accesible para trepar 1 nivel automáticamente sin atascarte.</p>
+                    <div className="font-pixel text-[9px] text-[#38BDF8]">MOVIMIENTO Y ESCALADA EN PARED</div>
+                    <p className="mt-1">Pulsa A / D o Flechas. Mantén W / ↑ pegado a una pared para aferrarte y escalar verticalmente gastando resistencia de pitones.</p>
                   </div>
                   <div className="p-3 bg-[#0E1017] border border-[#232530]">
-                    <div className="font-pixel text-[9px] text-[#FACC15]">TALADRO Y PERMUTA</div>
-                    <p className="mt-1">Pulsa <kbd className="px-1 bg-[#1C1D26] border border-[#3F4354]">{drillKey}</kbd> o clic izquierdo para taladrar; <kbd className="px-1 bg-[#1C1D26] border border-[#3F4354]">{swapKeys}</kbd> o clic derecho para permutar.</p>
+                    <div className="font-pixel text-[9px] text-[#FACC15]">TALADRO Y PERMUTA A DISTANCIA</div>
+                    <p className="mt-1">Pulsa <kbd className="px-1 bg-[#1C1D26] border border-[#3F4354]">{drillKey}</kbd> o clic izq. para taladrar; <kbd className="px-1 bg-[#1C1D26] border border-[#3F4354]">{swapKeys}</kbd> o clic der. (hasta alcance de garfio) para permutar.</p>
                   </div>
                   <div className="p-3 bg-[#0E1017] border border-[#232530]">
                     <div className="font-pixel text-[9px] text-[#F97316]">IMPULSO / FRENO AÉREO</div>
                     <p className="mt-1">Pulsa <kbd className="px-1 bg-[#1C1D26] border border-[#3F4354]">{dashKey}</kbd> para atravesar peligros o frenar una caída larga antes del impacto.</p>
                   </div>
                   <div className="p-3 bg-[#0E1017] border border-[#232530]">
-                    <div className="font-pixel text-[9px] text-[#A3E635]">SALTO TÁCTICO HACIA ARRIBA</div>
-                    <p className="mt-1">Mantén W / ↑ + Dash para impulso vertical por el eje cuando necesites escapar hacia arriba.</p>
+                    <div className="font-pixel text-[9px] text-[#A3E635]">⛓ GARFIO CINÉTICO [T] / SHIFT+CLIC</div>
+                    <p className="mt-1">Dispara el anclaje hacia bloques en altura para remontar verticalmente, atraer menas sueltas o aturdir hostiles cercanos.</p>
                   </div>
                 </div>
               )}

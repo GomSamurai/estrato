@@ -3,17 +3,25 @@ import {
   ArchiveSave,
   ArtifactId,
   ChassisId,
+  CosmeticId,
+  CosmeticSlot,
+  EnemySpeciesId,
   GadgetId,
   MaterialBag,
   MaterialId,
   MineralRecord,
+  OperatorCosmetics,
   OperatorMasteryRecord,
+  OperatorProfile,
   RelicId,
+  RigUpgrades,
   RunSummary,
   VisualSettings,
 } from '../types/game';
 import { CHASSIS_LIST, LORE_FRAGMENTS, MODULES } from '../data/catalog';
+import { DEFAULT_OPERATOR_COSMETICS, getCosmeticDef } from '../data/cosmetics';
 import { ARTIFACT_MILESTONES, ARTIFACTS } from '../data/collectibles';
+import { getReconstructionCost } from '../data/elevators';
 import {
   CHALLENGES,
   CONTRACT_POOL,
@@ -113,9 +121,9 @@ export function getXpForNextLevel(level: number): number {
 
 export function getDefaultMaterials(): MaterialBag {
   return {
-    ferrita: 8,
-    cuarzo: 4,
-    ignita: 2,
+    ferrita: 12,
+    cuarzo: 6,
+    ignita: 0,
     titanio: 0,
     eter: 0,
     alabastro: 0,
@@ -125,30 +133,267 @@ export function getDefaultMaterials(): MaterialBag {
 export function getDefaultGadgetInventory(): Record<GadgetId, number> {
   return {
     GAD_O2_CELL: 1,
-    GAD_SEISMIC_CHARGE: 1,
+    GAD_SEISMIC_CHARGE: 0,
     GAD_CRYO_BOMB: 0,
     GAD_PHASE_SWAP: 0,
     GAD_REPAIR_SHIELD: 0,
     GAD_OVERDRIVE_INJ: 0,
     GAD_SONAR_PULSE: 0,
     GAD_RESONANCE_CELL: 0,
+    GAD_CRYO_SIPHON: 0,
+    GAD_EMP_PULSE: 0,
+    GAD_ACID_FLASK: 0,
+    GAD_GRAPPLE_ANCHOR: 0,
   };
 }
 
-export function getDefaultArchive(): ArchiveSave {
+export function getDefaultRigUpgrades(): RigUpgrades {
   return {
-    isotopes: 65,
-    anomalyCores: 0,
+    drillTier: 0,
+    thrusterTier: 0,
+    tankTier: 0,
+    armorTier: 0,
+    capacitorTier: 0,
+    magnetTier: 0,
+    tetherTier: 0,
+    fluidSealTier: 0,
+    combatTier: 0,
+  };
+}
+
+export function normalizeRigUpgrades(raw?: Partial<RigUpgrades> | null): RigUpgrades {
+  const def = getDefaultRigUpgrades();
+  return {
+    drillTier: raw?.drillTier ?? def.drillTier,
+    thrusterTier: raw?.thrusterTier ?? def.thrusterTier,
+    tankTier: raw?.tankTier ?? def.tankTier,
+    armorTier: raw?.armorTier ?? def.armorTier,
+    capacitorTier: raw?.capacitorTier ?? def.capacitorTier,
+    magnetTier: raw?.magnetTier ?? def.magnetTier,
+    tetherTier: raw?.tetherTier ?? def.tetherTier,
+    fluidSealTier: raw?.fluidSealTier ?? def.fluidSealTier,
+    combatTier: raw?.combatTier ?? def.combatTier,
+  };
+}
+
+export function getDefaultOperatorProfile(chassisId: ChassisId = 'MKI_VERTICE'): OperatorProfile {
+  const starterBelt: (GadgetId | null)[] =
+    chassisId === 'MKI_VERTICE' ? ['GAD_O2_CELL', null, null] : [null, null, null];
+  const starterInv = getDefaultGadgetInventory();
+  if (chassisId !== 'MKI_VERTICE') {
+    starterInv.GAD_O2_CELL = 0;
+  }
+  const baseOwned: CosmeticId[] = ['COS_CAPE_NONE', 'COS_HEAD_NONE', 'COS_AURA_NONE', 'COS_TRAIL_NONE'];
+  return {
     xp: 0,
-    rigLevel: 1,
-    rigUpgrades: {
-      drillTier: 0,
-      thrusterTier: 0,
-      tankTier: 0,
-      armorTier: 0,
-      capacitorTier: 0,
-      magnetTier: 0,
+    level: 1,
+    rigUpgrades: getDefaultRigUpgrades(),
+    craftedRelics: [],
+    equippedRelics: [],
+    gadgetInventory: starterInv,
+    equippedBelt: starterBelt,
+    ownedCosmetics: [...baseOwned],
+    equippedCosmetics: { ...DEFAULT_OPERATOR_COSMETICS },
+    runs: 0,
+    maxDepth: 0,
+    blocksDestroyed: 0,
+    enemiesEliminated: 0,
+    resonanceUses: 0,
+  };
+}
+
+export function normalizeOperatorProfile(
+  raw: Partial<OperatorProfile> | undefined,
+  chassisId: ChassisId
+): OperatorProfile {
+  const base = getDefaultOperatorProfile(chassisId);
+  if (!raw) return base;
+  const xp = typeof raw.xp === 'number' && Number.isFinite(raw.xp) ? Math.max(0, raw.xp) : base.xp;
+  const hydratedBelt: (GadgetId | null)[] = [null, null, null];
+  if (Array.isArray(raw.equippedBelt)) {
+    for (let i = 0; i < 3; i++) {
+      hydratedBelt[i] = (raw.equippedBelt[i] as GadgetId | null) ?? null;
+    }
+  } else {
+    hydratedBelt[0] = base.equippedBelt[0];
+  }
+  const ownedSet = new Set<CosmeticId>([
+    'COS_CAPE_NONE',
+    'COS_HEAD_NONE',
+    'COS_AURA_NONE',
+    'COS_TRAIL_NONE',
+    ...(Array.isArray(raw.ownedCosmetics) ? (raw.ownedCosmetics as CosmeticId[]) : []),
+  ]);
+  const eqRaw = raw.equippedCosmetics;
+  const equippedCosmetics: OperatorCosmetics = {
+    cape: eqRaw?.cape && ownedSet.has(eqRaw.cape) ? eqRaw.cape : DEFAULT_OPERATOR_COSMETICS.cape,
+    headgear: eqRaw?.headgear && ownedSet.has(eqRaw.headgear) ? eqRaw.headgear : DEFAULT_OPERATOR_COSMETICS.headgear,
+    aura: eqRaw?.aura && ownedSet.has(eqRaw.aura) ? eqRaw.aura : DEFAULT_OPERATOR_COSMETICS.aura,
+    trail: eqRaw?.trail && ownedSet.has(eqRaw.trail) ? eqRaw.trail : DEFAULT_OPERATOR_COSMETICS.trail,
+  };
+  return {
+    xp,
+    level: getLevelFromXp(xp),
+    rigUpgrades: normalizeRigUpgrades(raw.rigUpgrades),
+    craftedRelics: Array.isArray(raw.craftedRelics) ? Array.from(new Set(raw.craftedRelics)) : [...base.craftedRelics],
+    equippedRelics: Array.isArray(raw.equippedRelics) ? [...raw.equippedRelics] : [...base.equippedRelics],
+    gadgetInventory: raw.gadgetInventory ? { ...getDefaultGadgetInventory(), ...raw.gadgetInventory } : { ...base.gadgetInventory },
+    equippedBelt: hydratedBelt,
+    ownedCosmetics: Array.from(ownedSet),
+    equippedCosmetics,
+    runs: typeof raw.runs === 'number' ? raw.runs : 0,
+    maxDepth: typeof raw.maxDepth === 'number' ? raw.maxDepth : 0,
+    blocksDestroyed: typeof raw.blocksDestroyed === 'number' ? raw.blocksDestroyed : 0,
+    enemiesEliminated: typeof raw.enemiesEliminated === 'number' ? raw.enemiesEliminated : 0,
+    resonanceUses: typeof raw.resonanceUses === 'number' ? raw.resonanceUses : 0,
+  };
+}
+
+export function getOperatorProfile(archive: ArchiveSave, chassisId: ChassisId = archive.selectedChassis): OperatorProfile {
+  const stored = archive.operators?.[chassisId];
+  if (stored) return normalizeOperatorProfile(stored, chassisId);
+  if (chassisId === archive.selectedChassis) {
+    return normalizeOperatorProfile(
+      {
+        xp: archive.xp,
+        level: archive.rigLevel,
+        rigUpgrades: archive.rigUpgrades,
+        craftedRelics: archive.craftedRelics,
+        equippedRelics: archive.equippedRelics,
+        gadgetInventory: archive.gadgetInventory,
+        equippedBelt: archive.equippedBelt,
+        runs: archive.operatorMastery?.[chassisId]?.runs || 0,
+        maxDepth: archive.operatorMastery?.[chassisId]?.maxDepth || 0,
+        blocksDestroyed: archive.operatorMastery?.[chassisId]?.blocks || 0,
+        resonanceUses: archive.operatorMastery?.[chassisId]?.resonanceUses || 0,
+      },
+      chassisId
+    );
+  }
+  return getDefaultOperatorProfile(chassisId);
+}
+
+export function syncSelectedOperatorMirrors(archive: ArchiveSave): ArchiveSave {
+  const active = getOperatorProfile(archive, archive.selectedChassis);
+  return {
+    ...archive,
+    xp: active.xp,
+    rigLevel: active.level,
+    rigUpgrades: normalizeRigUpgrades(active.rigUpgrades),
+    craftedRelics: [...active.craftedRelics],
+    equippedRelics: [...active.equippedRelics],
+    gadgetInventory: { ...active.gadgetInventory },
+    equippedBelt: [...active.equippedBelt],
+  };
+}
+
+export function updateOperatorProfile(
+  archive: ArchiveSave,
+  chassisId: ChassisId,
+  updater: (prev: OperatorProfile) => OperatorProfile
+): ArchiveSave {
+  const prev = getOperatorProfile(archive, chassisId);
+  const nextOp = normalizeOperatorProfile(updater(prev), chassisId);
+  const nextArchive: ArchiveSave = {
+    ...archive,
+    operators: {
+      ...(archive.operators || {}),
+      [chassisId]: nextOp,
     },
+  };
+  return syncSelectedOperatorMirrors(nextArchive);
+}
+
+export function selectOperatorChassis(archive: ArchiveSave, chassisId: ChassisId): ArchiveSave {
+  if (!archive.unlockedChassis.includes(chassisId)) return archive;
+  const profile = getOperatorProfile(archive, chassisId);
+  const next = syncSelectedOperatorMirrors({
+    ...archive,
+    selectedChassis: chassisId,
+    operators: {
+      ...(archive.operators || {}),
+      [chassisId]: profile,
+    },
+  });
+  saveArchive(next);
+  return next;
+}
+
+export function buyOperatorUpgrade(
+  archive: ArchiveSave,
+  chassisId: ChassisId,
+  key: keyof RigUpgrades,
+  cost: number,
+  reqDepth = 0
+): ArchiveSave | null {
+  const profile = getOperatorProfile(archive, chassisId);
+  const curTier = profile.rigUpgrades[key] ?? 0;
+  if (curTier >= 5 || getBestDepth(archive) < reqDepth || archive.isotopes < cost) return null;
+  const next = updateOperatorProfile(
+    {
+      ...archive,
+      isotopes: archive.isotopes - cost,
+    },
+    chassisId,
+    (p) => ({
+      ...p,
+      rigUpgrades: {
+        ...p.rigUpgrades,
+        [key]: curTier + 1,
+      },
+    })
+  );
+  saveArchive(next);
+  return next;
+}
+
+export function buyOperatorFieldKit(
+  archive: ArchiveSave,
+  chassisId: ChassisId,
+  isoCost: number,
+  gadgetsToAdd: Partial<Record<GadgetId, number>>
+): ArchiveSave | null {
+  if (archive.isotopes < isoCost) return null;
+  const maxSlots = getMaxBeltSlots(archive);
+  const next = updateOperatorProfile(
+    {
+      ...archive,
+      isotopes: archive.isotopes - isoCost,
+    },
+    chassisId,
+    (p) => {
+      const inv = { ...p.gadgetInventory };
+      const belt = [...p.equippedBelt];
+      for (const [gidKey, qty] of Object.entries(gadgetsToAdd)) {
+        const gid = gidKey as GadgetId;
+        const addAmt = Math.max(0, qty || 0);
+        if (addAmt <= 0) continue;
+        inv[gid] = Math.min(9, (inv[gid] || 0) + addAmt);
+        if (!belt.slice(0, maxSlots).includes(gid)) {
+          const emptyIdx = belt.slice(0, maxSlots).indexOf(null);
+          if (emptyIdx >= 0) belt[emptyIdx] = gid;
+        }
+      }
+      return {
+        ...p,
+        gadgetInventory: inv,
+        equippedBelt: belt,
+      };
+    }
+  );
+  saveArchive(next);
+  return next;
+}
+
+export function getDefaultArchive(): ArchiveSave {
+  const initialOp = getDefaultOperatorProfile('MKI_VERTICE');
+  const secondOp = getDefaultOperatorProfile('MKI_BRISA');
+  return {
+    isotopes: 25,
+    anomalyCores: 0,
+    xp: initialOp.xp,
+    rigLevel: initialOp.level,
+    rigUpgrades: { ...initialOp.rigUpgrades },
     unlockedChassis: ['MKI_VERTICE', 'MKI_BRISA'],
     selectedChassis: 'MKI_VERTICE',
     unlockedModules: [...DEFAULT_UNLOCKED_MODULES],
@@ -182,10 +427,10 @@ export function getDefaultArchive(): ArchiveSave {
     dailyBestDepth: 0,
     tutorialCompleted: false,
     materials: getDefaultMaterials(),
-    craftedRelics: [],
-    equippedRelics: [],
-    gadgetInventory: getDefaultGadgetInventory(),
-    equippedBelt: ['GAD_O2_CELL', null, null],
+    craftedRelics: [...initialOp.craftedRelics],
+    equippedRelics: [...initialOp.equippedRelics],
+    gadgetInventory: { ...initialOp.gadgetInventory },
+    equippedBelt: [...initialOp.equippedBelt],
     seenStoryIds: [],
     storyChoices: {},
     unlockedChapters: 1,
@@ -198,6 +443,15 @@ export function getDefaultArchive(): ArchiveSave {
     claimedArtifactMilestones: [],
     architectCrownUnlocked: false,
     operatorMastery: {},
+    unlockedElevators: [],
+    corporateKitClaimed: false,
+    seenCinematicIds: [],
+    reconstructionsCompleted: 0,
+    operators: {
+      MKI_VERTICE: initialOp,
+      MKI_BRISA: secondOp,
+    },
+    discoveredEnemies: {},
   };
 }
 
@@ -222,19 +476,21 @@ export function loadArchive(): ArchiveSave {
     const maxCampaign = typeof parsed.maxDepthCampaign === 'number' ? parsed.maxDepthCampaign : 0;
     const derivedChapters = Math.max(
       typeof parsed.unlockedChapters === 'number' ? parsed.unlockedChapters : 1,
-      maxCampaign >= 3000
-        ? 7
-        : maxCampaign >= 2500
-          ? 6
-          : maxCampaign >= 2000
-            ? 5
-            : maxCampaign >= 1500
-              ? 4
-              : maxCampaign >= 1000
-                ? 3
-                : maxCampaign >= 500
-                  ? 2
-                  : 1
+      maxCampaign >= 4450
+        ? 8
+        : maxCampaign >= 3850
+          ? 7
+          : maxCampaign >= 3200
+            ? 6
+            : maxCampaign >= 2550
+              ? 5
+              : maxCampaign >= 1900
+                ? 4
+                : maxCampaign >= 1250
+                  ? 3
+                  : maxCampaign >= 600
+                    ? 2
+                    : 1
     );
 
     const hydratedBelt: (GadgetId | null)[] = [null, null, null];
@@ -246,19 +502,61 @@ export function loadArchive(): ArchiveSave {
       hydratedBelt[0] = base.equippedBelt[0];
     }
 
-    return {
+    const unlockedList = Array.from(new Set([...base.unlockedChassis, ...(parsed.unlockedChassis || [])]));
+    const selectedChassis: ChassisId =
+      parsed.selectedChassis && unlockedList.includes(parsed.selectedChassis)
+        ? parsed.selectedChassis
+        : base.selectedChassis;
+
+    const migratedOperators: Partial<Record<ChassisId, OperatorProfile>> = {};
+    if (parsed.operators && typeof parsed.operators === 'object') {
+      for (const chId of Object.keys(parsed.operators) as ChassisId[]) {
+        migratedOperators[chId] = normalizeOperatorProfile(parsed.operators[chId], chId);
+      }
+    } else {
+      migratedOperators[selectedChassis] = normalizeOperatorProfile(
+        {
+          xp,
+          level: getLevelFromXp(xp),
+          rigUpgrades: parsed.rigUpgrades,
+          craftedRelics: parsed.craftedRelics,
+          equippedRelics: parsed.equippedRelics,
+          gadgetInventory: parsed.gadgetInventory,
+          equippedBelt: hydratedBelt,
+          runs: parsed.operatorMastery?.[selectedChassis]?.runs || 0,
+          maxDepth: parsed.operatorMastery?.[selectedChassis]?.maxDepth || 0,
+          blocksDestroyed: parsed.operatorMastery?.[selectedChassis]?.blocks || 0,
+          resonanceUses: parsed.operatorMastery?.[selectedChassis]?.resonanceUses || 0,
+        },
+        selectedChassis
+      );
+    }
+    for (const chId of unlockedList) {
+      if (!migratedOperators[chId]) {
+        const mast = parsed.operatorMastery?.[chId];
+        migratedOperators[chId] = normalizeOperatorProfile(
+          mast
+            ? {
+                runs: mast.runs,
+                maxDepth: mast.maxDepth,
+                blocksDestroyed: mast.blocks,
+                resonanceUses: mast.resonanceUses,
+              }
+            : undefined,
+          chId
+        );
+      }
+    }
+
+    const hydratedArchive: ArchiveSave = {
       ...base,
       ...parsed,
       xp,
       rigLevel: getLevelFromXp(xp),
-      rigUpgrades: { ...base.rigUpgrades, ...(parsed.rigUpgrades || {}) },
+      rigUpgrades: normalizeRigUpgrades(parsed.rigUpgrades),
       infra: { ...base.infra, ...(parsed.infra || {}) },
-      unlockedChassis: Array.from(new Set([...base.unlockedChassis, ...(parsed.unlockedChassis || [])])),
-      selectedChassis:
-        parsed.selectedChassis &&
-          Array.from(new Set([...base.unlockedChassis, ...(parsed.unlockedChassis || [])])).includes(parsed.selectedChassis)
-          ? parsed.selectedChassis
-          : base.selectedChassis,
+      unlockedChassis: unlockedList,
+      selectedChassis,
       unlockedModules: Array.from(new Set([...DEFAULT_UNLOCKED_MODULES, ...(parsed.unlockedModules || [])])),
       discoveredCodex: Array.from(new Set([...base.discoveredCodex, ...(parsed.discoveredCodex || [])])),
       discoveredLore: Array.from(new Set([...base.discoveredLore, ...(parsed.discoveredLore || [])])),
@@ -291,7 +589,20 @@ export function loadArchive(): ArchiveSave {
       architectCrownUnlocked: Boolean(parsed.architectCrownUnlocked),
       operatorMastery:
         parsed.operatorMastery && typeof parsed.operatorMastery === 'object' ? parsed.operatorMastery : {},
+      unlockedElevators: Array.isArray(parsed.unlockedElevators)
+        ? Array.from(new Set(parsed.unlockedElevators.filter((n) => typeof n === 'number' && n > 0))).sort(
+            (a, b) => a - b
+          )
+        : [],
+      corporateKitClaimed: Boolean(parsed.corporateKitClaimed),
+      seenCinematicIds: Array.isArray(parsed.seenCinematicIds) ? parsed.seenCinematicIds : [],
+      reconstructionsCompleted:
+        typeof parsed.reconstructionsCompleted === 'number' ? parsed.reconstructionsCompleted : 0,
+      operators: migratedOperators,
+      discoveredEnemies:
+        parsed.discoveredEnemies && typeof parsed.discoveredEnemies === 'object' ? parsed.discoveredEnemies : {},
     };
+    return syncSelectedOperatorMirrors(hydratedArchive);
   } catch {
     return getDefaultArchive();
   }
@@ -343,29 +654,45 @@ export function addMaterialsToBag(bag: MaterialBag, delta: Partial<MaterialBag>)
   return next;
 }
 
-export function craftRelic(archive: ArchiveSave, relicId: RelicId): ArchiveSave | null {
+export function craftRelic(
+  archive: ArchiveSave,
+  relicId: RelicId,
+  targetChassis: ChassisId = archive.selectedChassis
+): ArchiveSave | null {
   const def = RELICS.find((r) => r.id === relicId);
   if (!def) return null;
-  if (archive.craftedRelics.includes(relicId)) return null;
+  const profile = getOperatorProfile(archive, targetChassis);
+  if (profile.craftedRelics.includes(relicId)) return null;
   if (getBestDepth(archive) < (def.minDepth ?? 0)) return null;
   if (archive.isotopes < def.isoCost || !canAffordMaterials(archive.materials, def.matCost)) return null;
 
   const maxSlots = getMaxRelicSlots(archive);
-  const autoEquip = archive.equippedRelics.length < maxSlots;
-  const next: ArchiveSave = {
-    ...archive,
-    isotopes: archive.isotopes - def.isoCost,
-    materials: subtractMaterials(archive.materials, def.matCost),
-    craftedRelics: [...archive.craftedRelics, relicId],
-    equippedRelics: autoEquip ? [...archive.equippedRelics, relicId] : [...archive.equippedRelics],
-  };
+  const autoEquip = profile.equippedRelics.length < maxSlots;
+  const next = updateOperatorProfile(
+    {
+      ...archive,
+      isotopes: archive.isotopes - def.isoCost,
+      materials: subtractMaterials(archive.materials, def.matCost),
+    },
+    targetChassis,
+    (p) => ({
+      ...p,
+      craftedRelics: [...p.craftedRelics, relicId],
+      equippedRelics: autoEquip ? [...p.equippedRelics, relicId] : [...p.equippedRelics],
+    })
+  );
   saveArchive(next);
   return next;
 }
 
-export function toggleEquipRelic(archive: ArchiveSave, relicId: RelicId): ArchiveSave {
-  if (!archive.craftedRelics.includes(relicId)) return archive;
-  const equipped = [...archive.equippedRelics];
+export function toggleEquipRelic(
+  archive: ArchiveSave,
+  relicId: RelicId,
+  targetChassis: ChassisId = archive.selectedChassis
+): ArchiveSave {
+  const profile = getOperatorProfile(archive, targetChassis);
+  if (!profile.craftedRelics.includes(relicId)) return archive;
+  const equipped = [...profile.equippedRelics];
   const idx = equipped.indexOf(relicId);
   if (idx >= 0) {
     equipped.splice(idx, 1);
@@ -376,20 +703,28 @@ export function toggleEquipRelic(archive: ArchiveSave, relicId: RelicId): Archiv
     }
     equipped.push(relicId);
   }
-  const next: ArchiveSave = { ...archive, equippedRelics: equipped };
+  const next = updateOperatorProfile(archive, targetChassis, (p) => ({
+    ...p,
+    equippedRelics: equipped,
+  }));
   saveArchive(next);
   return next;
 }
 
-export function craftGadget(archive: ArchiveSave, gadgetId: GadgetId): ArchiveSave | null {
+export function craftGadget(
+  archive: ArchiveSave,
+  gadgetId: GadgetId,
+  targetChassis: ChassisId = archive.selectedChassis
+): ArchiveSave | null {
   const def = GADGETS.find((g) => g.id === gadgetId);
   if (!def) return null;
   if (getBestDepth(archive) < (def.minDepth ?? 0)) return null;
-  const owned = archive.gadgetInventory[gadgetId] || 0;
+  const profile = getOperatorProfile(archive, targetChassis);
+  const owned = profile.gadgetInventory[gadgetId] || 0;
   if (owned >= def.maxStack) return null;
   if (archive.isotopes < def.isoCost || !canAffordMaterials(archive.materials, def.matCost)) return null;
 
-  const belt = [...archive.equippedBelt];
+  const belt = [...profile.equippedBelt];
   const maxSlots = getMaxBeltSlots(archive);
   if (!belt.slice(0, maxSlots).includes(gadgetId)) {
     const emptyIdx = belt.slice(0, maxSlots).indexOf(null);
@@ -398,27 +733,42 @@ export function craftGadget(archive: ArchiveSave, gadgetId: GadgetId): ArchiveSa
     }
   }
 
-  const next: ArchiveSave = {
-    ...archive,
-    isotopes: archive.isotopes - def.isoCost,
-    materials: subtractMaterials(archive.materials, def.matCost),
-    gadgetInventory: {
-      ...archive.gadgetInventory,
-      [gadgetId]: owned + 1,
+  const next = updateOperatorProfile(
+    {
+      ...archive,
+      isotopes: archive.isotopes - def.isoCost,
+      materials: subtractMaterials(archive.materials, def.matCost),
     },
-    equippedBelt: belt,
-  };
+    targetChassis,
+    (p) => ({
+      ...p,
+      gadgetInventory: {
+        ...p.gadgetInventory,
+        [gadgetId]: (p.gadgetInventory[gadgetId] || 0) + 1,
+      },
+      equippedBelt: belt,
+    })
+  );
   saveArchive(next);
   return next;
 }
 
-export function setBeltSlot(archive: ArchiveSave, slotIdx: number, gadgetId: GadgetId | null): ArchiveSave {
+export function setBeltSlot(
+  archive: ArchiveSave,
+  slotIdx: number,
+  gadgetId: GadgetId | null,
+  targetChassis: ChassisId = archive.selectedChassis
+): ArchiveSave {
   const maxSlots = getMaxBeltSlots(archive);
   if (slotIdx < 0 || slotIdx >= maxSlots) return archive;
-  if (gadgetId && (archive.gadgetInventory[gadgetId] || 0) <= 0) return archive;
-  const belt = [...archive.equippedBelt];
+  const profile = getOperatorProfile(archive, targetChassis);
+  if (gadgetId && (profile.gadgetInventory[gadgetId] || 0) <= 0) return archive;
+  const belt = [...profile.equippedBelt];
   belt[slotIdx] = gadgetId;
-  const next: ArchiveSave = { ...archive, equippedBelt: belt };
+  const next = updateOperatorProfile(archive, targetChassis, (p) => ({
+    ...p,
+    equippedBelt: belt,
+  }));
   saveArchive(next);
   return next;
 }
@@ -552,7 +902,8 @@ export function applyRunResultToArchive(
   isDaily: boolean,
   dailyDateStr: string
 ): { updated: ArchiveSave; newUnlocks: string[] } {
-  const prevLevel = current.rigLevel || getLevelFromXp(current.xp || 0);
+  const opPrev = getOperatorProfile(current, summary.chassis);
+  const prevLevel = opPrev.level || getLevelFromXp(opPrev.xp || 0);
   const earnedXp =
     summary.xpEarned ??
     Math.max(
@@ -561,10 +912,12 @@ export function applyRunResultToArchive(
       summary.maxChain * 25 +
       summary.parries * 45 +
       summary.slagDestroyed * 12 +
+      (summary.enemiesKilled || 0) * 35 +
+      (summary.enemiesCrushed || 0) * 45 +
       (summary.victory ? 300 : 0)
     );
-  const nextXp = (current.xp || 0) + earnedXp;
-  const nextLevel = getLevelFromXp(nextXp);
+  const nextOpXp = (opPrev.xp || 0) + earnedXp;
+  const nextLevel = getLevelFromXp(nextOpXp);
 
   // Merge mineral stats from this run
   const mergedMinerals: Record<string, MineralRecord> = {};
@@ -583,19 +936,27 @@ export function applyRunResultToArchive(
     }
   }
 
-  // Merge earned materials
-  const nextMaterials = summary.materialsEarned
-    ? addMaterialsToBag(current.materials || EMPTY_MATERIAL_BAG, summary.materialsEarned)
-    : { ...(current.materials || EMPTY_MATERIAL_BAG) };
+  // Merge earned + banked materials (100% banked + 100% on victory or 75% on death)
+  const rawEarned = summary.materialsEarned || EMPTY_MATERIAL_BAG;
+  const rawBanked = summary.materialsBanked || EMPTY_MATERIAL_BAG;
+  const salvageEarned: Partial<MaterialBag> = {};
+  for (const k of Object.keys(rawEarned) as MaterialId[]) {
+    const val = rawEarned[k] || 0;
+    if (val > 0) {
+      salvageEarned[k] = summary.victory ? val : Math.max(1, Math.ceil(val * 0.75));
+    }
+  }
+  const withBanked = addMaterialsToBag(current.materials || EMPTY_MATERIAL_BAG, rawBanked);
+  const nextMaterials = addMaterialsToBag(withBanked, salvageEarned);
 
-  // Deduct used belt consumables from inventory and clear empty slots
-  const nextInventory = { ...(current.gadgetInventory || getDefaultGadgetInventory()) };
+  // Deduct used belt consumables strictly from THIS operator's inventory and belt
+  const nextInventory = { ...(opPrev.gadgetInventory || getDefaultGadgetInventory()) };
   if (summary.consumedBeltSlots && summary.consumedBeltSlots.length > 0) {
     for (const gid of summary.consumedBeltSlots) {
       nextInventory[gid] = Math.max(0, (nextInventory[gid] || 0) - 1);
     }
   }
-  const nextBelt = [...(current.equippedBelt || [null, null, null])].map((gid) =>
+  const nextBelt = [...(opPrev.equippedBelt || [null, null, null])].map((gid) =>
     gid && (nextInventory[gid] || 0) > 0 ? gid : null
   );
 
@@ -628,6 +989,24 @@ export function applyRunResultToArchive(
   }
   if (summary.depthMeters >= 3000) {
     runLore.add('LORE_16_CRONOLITO');
+  }
+  if ((summary.acidMelts || 0) >= 2 || summary.depthMeters >= 450) {
+    runLore.add('LORE_36_ACUIFEROS');
+  }
+  if ((summary.enemiesKilled || 0) >= 1) {
+    runLore.add('LORE_37_DRONES_EVASIVOS');
+  }
+  if ((summary.enemiesCrushed || 0) >= 1 || summary.depthMeters >= 700) {
+    runLore.add('LORE_38_ZAPADORES_TRAMPA');
+  }
+  if (summary.depthMeters >= 1100 || (summary.enemiesKilled || 0) >= 4) {
+    runLore.add('LORE_39_MIMICOS_FAUNA');
+  }
+  if (summary.depthMeters >= 1900) {
+    runLore.add('LORE_40_ESPECTRO_FASE');
+  }
+  if (summary.depthMeters >= 2800) {
+    runLore.add('LORE_41_ARCONTE');
   }
 
   // Merge discovered Artifacts & Operator Mastery
@@ -710,28 +1089,58 @@ export function applyRunResultToArchive(
     };
   });
 
-  // Unlock chapters by depth reached
+  // Unlock chapters by depth reached (8 chapters spanning 0..5,000m)
   const chapterFromDepth =
-    summary.depthMeters >= 3000
-      ? 7
-      : summary.depthMeters >= 2500
-        ? 6
-        : summary.depthMeters >= 2000
-          ? 5
-          : summary.depthMeters >= 1500
-            ? 4
-            : summary.depthMeters >= 1000
-              ? 3
-              : summary.depthMeters >= 500
-                ? 2
-                : 1;
+    summary.depthMeters >= 4450
+      ? 8
+      : summary.depthMeters >= 3850
+        ? 7
+        : summary.depthMeters >= 3200
+          ? 6
+          : summary.depthMeters >= 2550
+            ? 5
+            : summary.depthMeters >= 1900
+              ? 4
+              : summary.depthMeters >= 1250
+                ? 3
+                : summary.depthMeters >= 600
+                  ? 2
+                  : 1;
 
-  const next: ArchiveSave = {
+  const mergedEnemies: Partial<Record<EnemySpeciesId, { seen: number; killed: number; crushed: number }>> = {
+    ...(current.discoveredEnemies || {}),
+  };
+  if (summary.enemyStats) {
+    for (const [spKey, rec] of Object.entries(summary.enemyStats)) {
+      const sp = spKey as EnemySpeciesId;
+      if (!rec) continue;
+      const prevE = mergedEnemies[sp] || { seen: 0, killed: 0, crushed: 0 };
+      mergedEnemies[sp] = {
+        seen: prevE.seen + (rec.seen || 0),
+        killed: prevE.killed + (rec.killed || 0),
+        crushed: prevE.crushed + (rec.crushed || 0),
+      };
+    }
+  }
+
+  const nextOpProfile: OperatorProfile = normalizeOperatorProfile(
+    {
+      ...opPrev,
+      xp: nextOpXp,
+      level: nextLevel,
+      gadgetInventory: nextInventory,
+      equippedBelt: nextBelt,
+      runs: opPrev.runs + 1,
+      maxDepth: Math.max(opPrev.maxDepth, summary.depthMeters),
+      blocksDestroyed: opPrev.blocksDestroyed + runTotalBlocks,
+      enemiesEliminated: opPrev.enemiesEliminated + (summary.enemiesKilled || 0),
+      resonanceUses: opPrev.resonanceUses + (summary.resonanceUsed || 0),
+    },
+    summary.chassis
+  );
+
+  const next: ArchiveSave = syncSelectedOperatorMirrors({
     ...current,
-    xp: nextXp,
-    rigLevel: nextLevel,
-    rigUpgrades: { ...current.rigUpgrades },
-    infra: { ...current.infra },
     unlockedChassis: [...current.unlockedChassis],
     unlockedModules: [...current.unlockedModules],
     discoveredCodex: Array.from(new Set([...current.discoveredCodex, ...discoveredInRun])),
@@ -741,8 +1150,6 @@ export function applyRunResultToArchive(
     totalBlocksDestroyed: (current.totalBlocksDestroyed || 0) + runTotalBlocks,
     bestCombo: Math.max(current.bestCombo || 1, summary.maxCombo || 1),
     materials: nextMaterials,
-    gadgetInventory: nextInventory,
-    equippedBelt: nextBelt,
     seenStoryIds: Array.from(new Set([...(current.seenStoryIds || []), ...(summary.seenStoryIds || [])])),
     storyChoices: { ...(current.storyChoices || {}), ...(summary.storyChoicesMade || {}) },
     unlockedChapters: Math.max(current.unlockedChapters || 1, chapterFromDepth),
@@ -753,11 +1160,25 @@ export function applyRunResultToArchive(
     claimedArtifactMilestones: [...(current.claimedArtifactMilestones || [])],
     architectCrownUnlocked: Boolean(current.architectCrownUnlocked),
     operatorMastery: nextMastery,
-  };
+    unlockedElevators: Array.from(
+      new Set([...(current.unlockedElevators || []), ...(summary.elevatorsBuilt || [])])
+    ).sort((a, b) => a - b),
+    corporateKitClaimed: Boolean(
+      current.corporateKitClaimed || (summary.elevatorsBuilt || []).includes(350)
+    ),
+    seenCinematicIds: [...(current.seenCinematicIds || [])],
+    reconstructionsCompleted: current.reconstructionsCompleted || 0,
+    operators: {
+      ...(current.operators || {}),
+      [summary.chassis]: nextOpProfile,
+    },
+    discoveredEnemies: mergedEnemies,
+  });
 
   const newUnlocks: string[] = [];
   if (nextLevel > prevLevel) {
-    newUnlocks.push(`Evolución de Chasis: Nivel de Piloto ${nextLevel} alcanzado`);
+    const chName = CHASSIS_LIST.find((c) => c.id === summary.chassis)?.callsign || 'Operador';
+    newUnlocks.push(`${chName}: Nivel ${nextLevel} alcanzado`);
   }
 
   for (const artId of nextArtifacts) {
@@ -794,10 +1215,6 @@ export function applyRunResultToArchive(
         next.maxAscensionUnlocked += 1;
         newUnlocks.push(`Protocolo de Profundidad Nivel ${next.maxAscensionUnlocked}`);
       }
-      if (next.campaignWins >= 1 && next.infra.elevatorUnlock < 1) {
-        next.infra.elevatorUnlock = 1;
-        newUnlocks.push('Ascensor de Estrato (500 m)');
-      }
     }
   } else if (summary.mode === 'ENDLESS') {
     if (summary.depthMeters > next.maxDepthEndless) {
@@ -814,10 +1231,11 @@ export function applyRunResultToArchive(
     }
   }
 
-  // Unlock deep elevator automatically when chapter thresholds are cleared
-  const minElevatorFromChapter = Math.min(5, Math.max(0, next.unlockedChapters - 1));
-  if (minElevatorFromChapter > next.infra.elevatorUnlock) {
-    next.infra.elevatorUnlock = minElevatorFromChapter;
+  // Merge newly built in-situ elevators into newUnlocks notifications
+  for (const elDepth of summary.elevatorsBuilt || []) {
+    if (!(current.unlockedElevators || []).includes(elDepth)) {
+      newUnlocks.push(`Ascensor construido: Estación ${elDepth}m`);
+    }
   }
 
   if (isDaily) {
@@ -846,27 +1264,89 @@ export function applyRunResultToArchive(
     }
   };
 
-  if (summary.depthMeters >= 400) {
+  if (summary.depthMeters >= 900) {
     unlockChassis('MKII_ESPECTRO', 'Sable · Espectro');
   }
-  if (next.totalSlagDestroyed >= 220 && (getBestDepth(next) >= 350 || summary.depthMeters >= 350)) {
+  if (next.totalSlagDestroyed >= 450 && (getBestDepth(next) >= 1100 || summary.depthMeters >= 1100)) {
     unlockChassis('MKIII_YUNQUE', 'Bram · Yunque');
   }
-  if ((summary.maxChain >= 4 && getBestDepth(next) >= 550) || summary.depthMeters >= 750) {
+  if ((summary.maxChain >= 5 && getBestDepth(next) >= 1500) || summary.depthMeters >= 1800) {
     unlockChassis('MKVII_PIRO', 'Ignis · Crisol');
   }
-  if ((summary.parries >= 6 && getBestDepth(next) >= 800) || summary.depthMeters >= 1000) {
+  if ((summary.parries >= 10 && getBestDepth(next) >= 2100) || summary.depthMeters >= 2400) {
     unlockChassis('MKIV_METRONOMO', 'Lyra · Cadencia');
   }
-  if ((nextProgress.bossesDefeated || 0) >= 2 || summary.depthMeters >= 1400) {
+  if ((nextProgress.bossesDefeated || 0) >= 4 || summary.depthMeters >= 3200) {
     unlockChassis('MKV_TITAN', 'Orson · Titán');
   }
-  if (summary.depthMeters >= 2000) {
+  if (summary.depthMeters >= 4000) {
     unlockChassis('MKVI_QUANTUM', 'Vex · Cuántico');
   }
 
   saveArchive(next);
   return { updated: next, newUnlocks };
+}
+
+export function recordBuiltElevator(
+  archive: ArchiveSave,
+  depth: number,
+  archiveIsoSpent: number,
+  archiveMatSpent: Partial<MaterialBag>,
+  isCorporateFunded = false
+): ArchiveSave {
+  const nextElevators = Array.from(new Set([...(archive.unlockedElevators || []), depth])).sort(
+    (a, b) => a - b
+  );
+  const nextLore = new Set(archive.discoveredLore || ['LORE_01_BITACORA']);
+  nextLore.add('LORE_33_ASCENSORES');
+  const next: ArchiveSave = {
+    ...archive,
+    isotopes: Math.max(0, archive.isotopes - Math.max(0, archiveIsoSpent)),
+    materials: subtractMaterials(archive.materials || EMPTY_MATERIAL_BAG, archiveMatSpent),
+    unlockedElevators: nextElevators,
+    corporateKitClaimed: Boolean(archive.corporateKitClaimed || isCorporateFunded || depth === 350),
+    discoveredLore: Array.from(nextLore),
+  };
+  saveArchive(next);
+  return next;
+}
+
+export function canAffordBodyReconstruction(archive: ArchiveSave, depth: number): boolean {
+  if (depth <= 0) return true;
+  if (!(archive.unlockedElevators || []).includes(depth)) return false;
+  const cost = getReconstructionCost(depth, archive.infra?.elevatorUnlock || 0);
+  return (
+    archive.isotopes >= cost.isoCost &&
+    canAffordMaterials(archive.materials || EMPTY_MATERIAL_BAG, cost.matCost)
+  );
+}
+
+export function payBodyReconstruction(archive: ArchiveSave, depth: number): ArchiveSave | null {
+  if (depth <= 0) return archive;
+  if (!canAffordBodyReconstruction(archive, depth)) return null;
+  const cost = getReconstructionCost(depth, archive.infra?.elevatorUnlock || 0);
+  const nextLore = new Set(archive.discoveredLore || ['LORE_01_BITACORA']);
+  nextLore.add('LORE_34_BIOIMPRESION');
+  const next: ArchiveSave = {
+    ...archive,
+    isotopes: Math.max(0, archive.isotopes - cost.isoCost),
+    materials: subtractMaterials(archive.materials || EMPTY_MATERIAL_BAG, cost.matCost),
+    reconstructionsCompleted: (archive.reconstructionsCompleted || 0) + 1,
+    discoveredLore: Array.from(nextLore),
+  };
+  saveArchive(next);
+  return next;
+}
+
+export function markCinematicSeen(archive: ArchiveSave, cinematicId: string): ArchiveSave {
+  const prev = archive.seenCinematicIds || [];
+  if (prev.includes(cinematicId)) return archive;
+  const next: ArchiveSave = {
+    ...archive,
+    seenCinematicIds: [...prev, cinematicId],
+  };
+  saveArchive(next);
+  return next;
 }
 
 export function buyChassisUnlock(archive: ArchiveSave, id: ChassisId): ArchiveSave | null {
@@ -876,12 +1356,82 @@ export function buyChassisUnlock(archive: ArchiveSave, id: ChassisId): ArchiveSa
   if (getBestDepth(archive) < (def.minDepth ?? 0)) return null;
   const cost = def.unlockIsoCost ?? 0;
   if (cost <= 0 || archive.isotopes < cost) return null;
-  const next: ArchiveSave = {
+  const freshOp = getOperatorProfile(archive, id);
+  const next = syncSelectedOperatorMirrors({
     ...archive,
     isotopes: archive.isotopes - cost,
     unlockedChassis: [...archive.unlockedChassis, id],
     selectedChassis: id,
-  };
+    operators: {
+      ...(archive.operators || {}),
+      [id]: freshOp,
+    },
+  });
+  saveArchive(next);
+  return next;
+}
+
+const SLOT_FIELD_MAP: Record<CosmeticSlot, keyof OperatorCosmetics> = {
+  CAPE: 'cape',
+  HEADGEAR: 'headgear',
+  AURA: 'aura',
+  TRAIL: 'trail',
+};
+
+export function buyOperatorCosmetic(
+  archive: ArchiveSave,
+  chassisId: ChassisId,
+  cosmeticId: CosmeticId
+): ArchiveSave | null {
+  const def = getCosmeticDef(cosmeticId);
+  if (!def) return null;
+  const profile = getOperatorProfile(archive, chassisId);
+  const owned = new Set(profile.ownedCosmetics || []);
+  if (owned.has(cosmeticId)) return null;
+  if (getBestDepth(archive) < def.minDepth || archive.isotopes < def.isoCost) return null;
+
+  owned.add(cosmeticId);
+  const slotField = SLOT_FIELD_MAP[def.slot];
+  const prevEq = profile.equippedCosmetics || { ...DEFAULT_OPERATOR_COSMETICS };
+  const next = updateOperatorProfile(
+    {
+      ...archive,
+      isotopes: archive.isotopes - def.isoCost,
+    },
+    chassisId,
+    (p) => ({
+      ...p,
+      ownedCosmetics: Array.from(owned),
+      equippedCosmetics: {
+        ...prevEq,
+        [slotField]: cosmeticId,
+      },
+    })
+  );
+  saveArchive(next);
+  return next;
+}
+
+export function equipOperatorCosmetic(
+  archive: ArchiveSave,
+  chassisId: ChassisId,
+  cosmeticId: CosmeticId
+): ArchiveSave {
+  const def = getCosmeticDef(cosmeticId);
+  if (!def) return archive;
+  const profile = getOperatorProfile(archive, chassisId);
+  const owned = new Set(profile.ownedCosmetics || []);
+  if (!owned.has(cosmeticId) && def.isoCost > 0) return archive;
+
+  const slotField = SLOT_FIELD_MAP[def.slot];
+  const prevEq = profile.equippedCosmetics || { ...DEFAULT_OPERATOR_COSMETICS };
+  const next = updateOperatorProfile(archive, chassisId, (p) => ({
+    ...p,
+    equippedCosmetics: {
+      ...prevEq,
+      [slotField]: cosmeticId,
+    },
+  }));
   saveArchive(next);
   return next;
 }

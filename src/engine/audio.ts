@@ -27,6 +27,7 @@ export type MusicThemeId =
   | 'STRATUM_5'
   | 'STRATUM_6'
   | 'STRATUM_7'
+  | 'STRATUM_8'
   | 'BOSS'
   | 'OVERDRIVE';
 
@@ -439,6 +440,53 @@ const THEMES: Record<MusicThemeId, ThemeConfig> = {
     arpPattern: [7, 10, 11, 14, 11, 10, 8, 11, 7, 9, 11, 14, 12, 11, 10, 9],
   },
 
+  // VIII. CÁMARA CERO: Imperial Crimson & Gold Apocalyptic Climax (C# Phrygian Dominant)
+  STRATUM_8: {
+    id: 'STRATUM_8',
+    title: 'Cámara Cero · Corazón del Planeta',
+    rootHz: 69.3, // C#2
+    intervals: [0, 1, 4, 5, 7, 8, 10, 12, 13, 16, 17, 19, 20, 22, 24],
+    calmBpm: 112,
+    freneticBpm: 156,
+    timbre: 'COSMIC_LEAD',
+    chords: [
+      [0, 4, 7, 10],
+      [1, 5, 8, 12],
+      [0, 4, 7, 13],
+      [-2, 1, 5, 8],
+      [0, 4, 7, 10],
+      [5, 8, 12, 16],
+      [1, 4, 8, 12],
+      [-2, 4, 7, 10],
+    ],
+    melodyA: [
+      7, -1, 8, 10, 11, -2, 14, -2, 13, -2, 11, -2, 10, 8, 7, -1,
+      8, -1, 10, 11, 13, -2, 11, -2, 10, -2, 8, -2, 7, -2, -1, -1,
+    ],
+    melodyB: [
+      14, -2, 13, -2, 11, -2, 10, -1, 8, -2, 10, -2, 11, -2, 13, -1,
+      14, -2, 11, -2, 10, -2, 8, -2, 7, -2, -2, -2, -1, -1, -1, -1,
+    ],
+    melodyC: [
+      7, 8, 10, 11, 13, -2, 14, -2, 11, 13, 14, 13, 11, 10, 8, 7,
+      10, -2, 8, -2, 7, -2, 5, -2, 4, -2, 7, -2, -1, -1, -1, -1,
+    ],
+    melodyD: [
+      14, -2, 11, -2, 13, -2, 10, -2, 11, -2, 8, -2, 10, -2, 7, -1,
+      8, -2, 7, -2, 4, -2, 1, -2, 0, -2, -2, -2, -1, -1, -1, -1,
+    ],
+    counterMelody: [
+      0, -1, 1, 3, 4, -2, 7, -2, 6, -2, 4, -2, 3, 1, 0, -1,
+      1, -1, 3, 4, 6, -2, 4, -2, 3, -2, 1, -2, 0, -2, -1, -1,
+    ],
+    bassCalm: [0, 0, 1, -1, 0, 0, 4, 1, 0, 0, 5, -1, 1, 4, 0, -1],
+    bassDrive: [
+      0, 0, 7, 0, 1, 1, 7, 1, 0, 0, 8, 7, 5, 4, 1, 0,
+      0, 0, 7, 0, 4, 4, 8, 4, 5, 6, 7, 8, 7, 4, 1, 0,
+    ],
+    arpPattern: [7, 8, 11, 13, 14, 13, 11, 8, 7, 10, 11, 14, 13, 11, 8, 7],
+  },
+
   // GUARDIAN BOSS: Ferocious Boss Fight Theme (E Minor)
   BOSS: {
     id: 'BOSS',
@@ -542,6 +590,7 @@ const STRATUM_THEME_IDS: MusicThemeId[] = [
   'STRATUM_5',
   'STRATUM_6',
   'STRATUM_7',
+  'STRATUM_8',
 ];
 
 export function resolveMusicThemeId(
@@ -585,8 +634,8 @@ class SoundEngine {
   private noiseBuffer: AudioBuffer | null = null;
 
   private enabled = true;
-  private musicVolume = 0.78;
-  private sfxVolume = 0.9;
+  private musicVolume = 0.85;
+  private sfxVolume = 1.0;
   private bpm = 96;
   private lastTickTime = 0;
   private stepPhase = 0;
@@ -621,20 +670,20 @@ class SoundEngine {
       this.ctx = new AudioCtx();
 
       this.compressor = this.ctx.createDynamicsCompressor();
-      this.compressor.threshold.value = -13;
-      this.compressor.knee.value = 18;
-      this.compressor.ratio.value = 3.8;
-      this.compressor.attack.value = 0.004;
-      this.compressor.release.value = 0.18;
+      this.compressor.threshold.value = -6;
+      this.compressor.knee.value = 10;
+      this.compressor.ratio.value = 6;
+      this.compressor.attack.value = 0.002;
+      this.compressor.release.value = 0.14;
 
       this.masterGain = this.ctx.createGain();
-      this.masterGain.gain.value = this.enabled ? 0.54 : 0;
+      this.masterGain.gain.value = this.enabled ? 1.25 : 0;
 
       this.musicVolGain = this.ctx.createGain();
-      this.musicVolGain.gain.value = this.musicVolume;
+      this.musicVolGain.gain.value = this.musicVolume * 1.45;
 
       this.sfxBus = this.ctx.createGain();
-      this.sfxBus.gain.value = this.sfxVolume;
+      this.sfxBus.gain.value = this.sfxVolume * 1.75;
 
       this.musicFilter = this.ctx.createBiquadFilter();
       this.musicFilter.type = 'lowpass';
@@ -645,7 +694,7 @@ class SoundEngine {
       this.sidechainGain.gain.value = 1.0;
 
       this.musicBus = this.ctx.createGain();
-      this.musicBus.gain.value = 0.9;
+      this.musicBus.gain.value = 1.05;
 
       this.bossDistortion = this.ctx.createWaveShaper();
       this.bossDistortion.curve = makeSoftClipCurve(22);
@@ -705,10 +754,18 @@ class SoundEngine {
       this.musicFilter.connect(this.musicVolGain);
       this.musicVolGain.connect(this.compressor);
 
-      // SFX routing: sfxBus -> compressor -> masterGain -> destination
+      // SFX routing: sfxBus -> compressor -> masterGain -> safety brickwall limiter -> destination
+      const limiter = this.ctx.createDynamicsCompressor();
+      limiter.threshold.value = -1.2;
+      limiter.knee.value = 2;
+      limiter.ratio.value = 18;
+      limiter.attack.value = 0.001;
+      limiter.release.value = 0.06;
+
       this.sfxBus.connect(this.compressor);
       this.compressor.connect(this.masterGain);
-      this.masterGain.connect(this.ctx.destination);
+      this.masterGain.connect(limiter);
+      limiter.connect(this.ctx.destination);
 
       // 1s white noise buffer for tactile rock/steam/acid transients
       const sampleRate = this.ctx.sampleRate;
@@ -809,7 +866,7 @@ class SoundEngine {
   public setEnabled(val: boolean) {
     this.enabled = val;
     if (this.masterGain && this.ctx) {
-      this.masterGain.gain.setTargetAtTime(val ? 0.54 : 0, this.ctx.currentTime, 0.03);
+      this.masterGain.gain.setTargetAtTime(val ? 1.25 : 0, this.ctx.currentTime, 0.03);
     }
   }
 
@@ -820,14 +877,14 @@ class SoundEngine {
   public setMusicVolume(vol: number) {
     this.musicVolume = Math.max(0, Math.min(1, vol));
     if (this.musicVolGain && this.ctx) {
-      this.musicVolGain.gain.setTargetAtTime(this.musicVolume, this.ctx.currentTime, 0.04);
+      this.musicVolGain.gain.setTargetAtTime(this.musicVolume * 1.45, this.ctx.currentTime, 0.04);
     }
   }
 
   public setSfxVolume(vol: number) {
     this.sfxVolume = Math.max(0, Math.min(1, vol));
     if (this.sfxBus && this.ctx) {
-      this.sfxBus.gain.setTargetAtTime(this.sfxVolume, this.ctx.currentTime, 0.04);
+      this.sfxBus.gain.setTargetAtTime(this.sfxVolume * 1.75, this.ctx.currentTime, 0.04);
     }
   }
 

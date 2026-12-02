@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Keyboard, RotateCcw, Smartphone, X } from 'lucide-react';
+import { Keyboard, RotateCcw, SlidersHorizontal, Smartphone, Volume2, X } from 'lucide-react';
 import {
   ControlAction,
   KeyBindingPresetId,
@@ -29,7 +29,7 @@ interface ControlsModalProps {
   visualSettings: VisualSettings;
   onUpdateVisualSettings: (next: VisualSettings) => void;
   onClose: () => void;
-  initialSection?: 'KEYBOARD' | 'MOBILE';
+  initialSection?: 'KEYBOARD' | 'MOBILE' | 'VISUAL';
 }
 
 export const ControlsModal: React.FC<ControlsModalProps> = ({
@@ -40,7 +40,7 @@ export const ControlsModal: React.FC<ControlsModalProps> = ({
   onClose,
   initialSection = 'KEYBOARD',
 }) => {
-  const [section, setSection] = useState<'KEYBOARD' | 'MOBILE'>(initialSection);
+  const [section, setSection] = useState<'KEYBOARD' | 'MOBILE' | 'VISUAL'>(initialSection);
   const [listening, setListening] = useState<{ action: ControlAction; slot: 0 | 1 } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -133,9 +133,9 @@ export const ControlsModal: React.FC<ControlsModalProps> = ({
         {/* Header */}
         <div className="px-4 sm:px-5 py-3.5 border-b-2 border-[#262834] flex items-center justify-between gap-3 shrink-0">
           <div>
-            <div className="font-pixel text-[10px] text-[#FACC15] tracking-wider">CONFIGURACIÓN DE CONTROL</div>
+            <div className="font-pixel text-[10px] text-[#FACC15] tracking-wider">AJUSTES DEL SISTEMA</div>
             <h2 className="font-display text-2xl sm:text-3xl font-bold text-white leading-tight">
-              Editor de Teclas y Modo Táctil
+              Ajustes y Controles
             </h2>
           </div>
           <button
@@ -185,6 +185,22 @@ export const ControlsModal: React.FC<ControlsModalProps> = ({
             >
               <Smartphone className="w-3.5 h-3.5" />
               Móvil / Táctil ({touchMode === 'HYBRID' ? 'Híbrido' : 'Gestual'})
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                soundEngine.playUiClick();
+                setListening(null);
+                setSection('VISUAL');
+              }}
+              className={`px-3 py-1.5 border-2 font-pixel text-[10px] flex items-center gap-1.5 cursor-pointer ${
+                section === 'VISUAL'
+                  ? 'border-[#A3E635] bg-[#121F12] text-[#A3E635]'
+                  : 'border-[#2B2D38] bg-[#14151C] text-[#A1A1AA] hover:text-white'
+              }`}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              Audio y Pantalla
             </button>
           </div>
           {notice && <span className="text-[11px] font-mono text-[#FACC15]">{notice}</span>}
@@ -491,6 +507,136 @@ export const ControlsModal: React.FC<ControlsModalProps> = ({
                     className="pixel-btn px-2.5 py-1 font-pixel text-[9px] text-[#38BDF8] cursor-pointer"
                   >
                     Ergonómico Móvil (60%)
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {section === 'VISUAL' && (
+            <div className="space-y-4">
+              <div className="pixel-panel p-4 bg-[#0D0E14] space-y-3">
+                <div className="flex items-center gap-2 font-pixel text-[10px] text-[#FACC15]">
+                  <Volume2 className="w-3.5 h-3.5" />
+                  MEZCLA DE AUDIO
+                </div>
+                <div className="space-y-2.5 text-xs font-mono">
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-[#A1A1AA] w-20 shrink-0">Música</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      value={Math.round((visualSettings.musicVolume ?? 0.78) * 100)}
+                      onChange={(e) =>
+                        onUpdateVisualSettings({
+                          ...visualSettings,
+                          musicVolume: Number(e.target.value) / 100,
+                        })
+                      }
+                      className="flex-1 accent-[#FACC15]"
+                    />
+                    <span className="text-white w-10 text-right tabular-nums">
+                      {Math.round((visualSettings.musicVolume ?? 0.78) * 100)}%
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-[#A1A1AA] w-20 shrink-0">Efectos</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      value={Math.round((visualSettings.sfxVolume ?? 0.9) * 100)}
+                      onChange={(e) =>
+                        onUpdateVisualSettings({
+                          ...visualSettings,
+                          sfxVolume: Number(e.target.value) / 100,
+                        })
+                      }
+                      className="flex-1 accent-[#38BDF8]"
+                    />
+                    <span className="text-white w-10 text-right tabular-nums">
+                      {Math.round((visualSettings.sfxVolume ?? 0.9) * 100)}%
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="pixel-panel p-4 bg-[#0D0E14] space-y-3">
+                <div className="font-pixel text-[10px] text-[#38BDF8]">
+                  EFECTOS VISUALES, FLUIDOS Y CINEMÁTICA
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      soundEngine.playUiClick();
+                      const order: Array<VisualSettings['crtMode']> = ['SUBTLE', 'ARCADE', 'OFF'];
+                      const next = order[(order.indexOf(visualSettings.crtMode) + 1) % order.length];
+                      onUpdateVisualSettings({ ...visualSettings, crtMode: next });
+                    }}
+                    className="pixel-btn py-2 px-3 font-pixel text-[10px] text-white cursor-pointer"
+                  >
+                    CRT: {visualSettings.crtMode === 'SUBTLE' ? 'SUTIL' : visualSettings.crtMode}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      soundEngine.playUiClick();
+                      onUpdateVisualSettings({ ...visualSettings, pixelGlow: !visualSettings.pixelGlow });
+                    }}
+                    className="pixel-btn py-2 px-3 font-pixel text-[10px] text-white cursor-pointer"
+                  >
+                    LUZ / BLOOM: {visualSettings.pixelGlow ? 'ON' : 'OFF'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      soundEngine.playUiClick();
+                      onUpdateVisualSettings({
+                        ...visualSettings,
+                        screenShake: visualSettings.screenShake > 0 ? 0 : 1,
+                      });
+                    }}
+                    className="pixel-btn py-2 px-3 font-pixel text-[10px] text-white cursor-pointer"
+                  >
+                    SHAKE: {visualSettings.screenShake > 0 ? 'ON' : 'OFF'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      soundEngine.playUiClick();
+                      onUpdateVisualSettings({
+                        ...visualSettings,
+                        cinematicSlowMo: visualSettings.cinematicSlowMo === false,
+                      });
+                    }}
+                    className="pixel-btn py-2 px-3 font-pixel text-[10px] text-[#FACC15] cursor-pointer"
+                  >
+                    CÁMARA LENTA: {visualSettings.cinematicSlowMo !== false ? 'ON' : 'OFF'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      soundEngine.playUiClick();
+                      onUpdateVisualSettings({
+                        ...visualSettings,
+                        fluidParticles: visualSettings.fluidParticles === false,
+                      });
+                    }}
+                    className="pixel-btn py-2 px-3 font-pixel text-[10px] text-[#38BDF8] cursor-pointer"
+                  >
+                    FLUIDOS FX: {visualSettings.fluidParticles !== false ? 'ON' : 'OFF'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      soundEngine.playUiClick();
+                      onUpdateVisualSettings({ ...visualSettings, skipIntro: !visualSettings.skipIntro });
+                    }}
+                    className="pixel-btn py-2 px-3 font-pixel text-[10px] text-[#A3E635] cursor-pointer"
+                  >
+                    INTRO: {visualSettings.skipIntro ? 'OFF' : 'ON'}
                   </button>
                 </div>
               </div>

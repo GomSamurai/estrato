@@ -16,13 +16,18 @@ import {
   GadgetId,
   GameMode,
   GRID_COLS,
+  CENTER_COL,
   HazardType,
   IGNITE_FUSE_FRAMES,
   INPUT_BUFFER_FRAMES,
+  InRunCinematicEvent,
   LAST_BREATH_FRAMES,
   MaterialBag,
   MaterialId,
   MineralRecord,
+  NearbyElevatorHint,
+  OperatorCosmetics,
+  OperatorProfile,
   AcidPuddle,
   ActiveFeverEvent,
   Archetype,
@@ -30,6 +35,7 @@ import {
   FeverEventType,
   ORIENT_THRESHOLD_FRAMES,
   OVERDRIVE_DURATION_FRAMES,
+  PendingElevatorPrompt,
   PLAYER_SPEED_CELLS_PER_SEC,
   RadarMilestone,
   RelicId,
@@ -45,15 +51,23 @@ import {
   TrialId,
 } from '../types/game';
 import { CHASSIS_LIST, LORE_FRAGMENTS, MODULES, OVERCHARGES, STRATA } from '../data/catalog';
+import { DEFAULT_OPERATOR_COSMETICS } from '../data/cosmetics';
 import { ARTIFACTS, getArtifactPermanentBonuses } from '../data/collectibles';
 import { EMPTY_MATERIAL_BAG, TRIAL_DEFS } from '../data/crafting';
+import { ELEVATOR_STATIONS, getElevatorStationAtDepth, mergeMaterialBags } from '../data/elevators';
 import { SPEAKER_PROFILES, STORY_TRANSMISSIONS } from '../data/story';
-import { getBestDepth } from '../storage/archive';
+import { getBestDepth, getOperatorProfile, normalizeRigUpgrades } from '../storage/archive';
 import { SeededRNG } from './rng';
 import { soundEngine } from './audio';
 import { BlastWave, FloatingText, FxWorld } from './fx';
+import { FluidWorld, F_ACID, F_CRYO, F_LAVA, F_MIASMA, F_WATER } from './fluids';
+import { EnemyEntity, EnemyManager } from './enemies';
+import { ENEMY_SPECS } from '../data/enemies';
 
 export type { BlastWave, FloatingText };
+
+const CAMPAIGN_BREACH_ROWS = [260, 700, 1120, 1650, 2280, 2950, 3580, 4220, 4750] as const;
+const CAMPAIGN_BOSS_ROWS = [600, 1250, 1900, 2550, 3200, 4450, 5000] as const;
 
 export interface InputState {
   left: boolean;
@@ -68,6 +82,7 @@ export interface InputState {
   rerollPressed: boolean;
   dashPressed?: boolean;
   overdrivePressed?: boolean;
+  tetherPressed?: boolean;
   gadget1Pressed?: boolean;
   gadget2Pressed?: boolean;
   gadget3Pressed?: boolean;
@@ -120,6 +135,13 @@ export interface SimConfig {
   trialId?: TrialId;
   skipSeenDialogues?: boolean;
   enableTutorial?: boolean;
+  reconstructedFromElevator?: boolean;
+  onElevatorBuilt?: (
+    depth: number,
+    archiveIsoSpent: number,
+    archiveMatSpent: Partial<MaterialBag>,
+    isCorporateFunded: boolean
+  ) => void;
   onTutorialComplete?: () => void;
   onGarbageSend?: (amount: number) => void;
 }
@@ -195,7 +217,7 @@ export function isColoredClusterKind(kind: CellState | undefined): boolean {
 }
 
 export function isPassableForPlayer(cell: Cell, phasesIgniting: boolean): boolean {
-  if (cell.state === 'EMPTY' || cell.state === 'DETONATING') return true;
+  if (!cell || cell.state === 'EMPTY' || !cell.kind || cell.kind === 'EMPTY' || cell.state === 'DETONATING') return true;
   if (cell.kind === 'OXYGEN' || cell.kind === 'EXTRACTION_TUBE') return true;
   if (phasesIgniting && cell.state === 'IGNITING') return true;
   return false;
@@ -210,11 +232,11 @@ export class EstratoSimulation {
 
   // Player state (py is feet Y in world row units; body occupies gridRow = Math.floor(py - 0.45))
   public playerState: 'idle' | 'moving' | 'falling' = 'idle';
-  public gridCol = 4;
+  public gridCol = CENTER_COL;
   public gridRow = 4;
-  public targetCol = 4;
+  public targetCol = CENTER_COL;
   public targetRow = 4;
-  public px = 4;
+  public px = CENTER_COL;
   public py = 5;
   public vx = 0;
   public vy = 0;
@@ -241,13 +263,50 @@ export class EstratoSimulation {
   public tutorialIgnitions = 0;
   public tutorialO2Collected = 0;
 
-  // Coyote Crush (9 frames)
+  // Coyote Crush (strict falling-block physical contact window)
   public coyoteCrushTimer = 0;
   public coyoteCrushCellPos: { r: number; c: number } | null = null;
 
   // Input buffer (5 frames)
-  private bufferedAction: 'DRILL' | 'SWAP_L' | 'SWAP_R' | null = null;
+  private bufferedAction: 'DRILL' | 'SWAP_L' | 'SWAP_R' | 'TETHER' | null = null;
   private bufferTimer = 0;
+
+  // Per-operator profile, real pixel fluids, intelligent enemy ecosystem & vertical climb / tether
+  private operatorProfile: OperatorProfile;
+  public fluids: FluidWorld = new FluidWorld();
+  public enemies: EnemyManager = new EnemyManager();
+  public isWallClinging = false;
+  public wallClingSide: -1 | 0 | 1 = 0;
+  public climbStamina = 100;
+  public climbMaxStamina = 100;
+  public tetherCooldown = 0;
+  public tetherMaxCooldown = 120;
+  public activeTetherBeam: {
+    fromX: number;
+    fromY: number;
+    toX: number;
+    toY: number;
+    kind: 'PULL' | 'GRAPPLE' | 'SWAP' | 'ENEMY';
+    life: number;
+    maxLife: number;
+    color: string;
+  } | null = null;
+
+  // Cinematography Director (slow-mo, hit-stop, letterbox, chromatic aberration & callouts)
+  public cinematicSlowMoEnabled = true;
+  public timeScale = 1.0;
+  public cinematicBarRatio = 0;
+  private cinematicBarsTimer = 0;
+  public chromaticAberration = 0;
+  public hurtFlashTimer = 0;
+  public landSquashTimer = 0;
+  public cinematicCallout: {
+    title: string;
+    subtitle: string;
+    color: string;
+    timer: number;
+    maxTimer: number;
+  } | null = null;
 
   // Oxygen & Progression
   public oxygen = 100;
@@ -265,8 +324,35 @@ export class EstratoSimulation {
   public shakeY = 0;
   public shakeTimer = 0;
 
-  // Camera
+  // Camera & Forced-Path Terrain Steering
   public cameraRow = 5;
+  public cameraCol = CENTER_COL;
+  private forcedPathCol = CENTER_COL;
+  private forcedPathDir: -1 | 1 = 1;
+
+  private isLethalFallingBlock(cell: Cell | undefined): boolean {
+    if (!cell || cell.state !== 'FALLING') return false;
+    if (!cell.kind || cell.kind === 'EMPTY') return false;
+    if (cell.kind === 'OXYGEN' || cell.kind === 'EXTRACTION_TUBE') return false;
+    return true;
+  }
+
+  private isBlockPhysicallyContactingPlayer(r: number, c: number, cell: Cell | undefined): boolean {
+    if (!this.isLethalFallingBlock(cell) || !cell) return false;
+    if (Math.abs(this.px - c) >= 0.4) return false;
+    const blockTop = r + (cell.fallOffset ?? 0);
+    const blockBottom = blockTop + 1;
+    const playerTop = this.py - 0.86;
+    const playerBottom = this.py - 0.08;
+    return blockBottom >= playerTop - 0.1 && blockTop <= playerBottom;
+  }
+
+  private clearCoyoteCrushIfAt(r: number, c: number): void {
+    if (this.coyoteCrushCellPos && this.coyoteCrushCellPos.r === r && this.coyoteCrushCellPos.c === c) {
+      this.coyoteCrushTimer = 0;
+      this.coyoteCrushCellPos = null;
+    }
+  }
 
   // Roguelite state
   public modules: ActiveModule[] = [];
@@ -329,6 +415,7 @@ export class EstratoSimulation {
   private notifiedSynergies: Set<string> = new Set();
   public actionPose: RigPose | null = null;
   public actionPoseTimer = 0;
+  public turnFeedbackTimer = 0;
   public dashCooldown = 0;
   public overdrive = 0;
   public overdriveTimer = 0;
@@ -450,44 +537,73 @@ export class EstratoSimulation {
   private bioFilterBlockCount = 0;
   private lastBanterFrame = -400;
 
+  // Elevators, Body Reconstruction Banking, Swap Puzzles & In-Run Cinematics
+  public pendingElevator: PendingElevatorPrompt | null = null;
+  public nearbyElevatorHint: NearbyElevatorHint | null = null;
+  public builtElevatorsInRun: number[] = [];
+  public bankedMaterials: MaterialBag = { ...EMPTY_MATERIAL_BAG };
+  public pendingCinematic: InRunCinematicEvent | null = null;
+  private cinematicQueue: InRunCinematicEvent[] = [];
+  private seenCinematicIds: Set<string> = new Set();
+  private interactedBuiltElevators: Set<number> = new Set();
+  private autoPromptedElevators: Set<number> = new Set();
+  private notifiedHiddenElevators: Set<number> = new Set();
+  private enteredStrataCinematics: Set<number> = new Set();
+  private activityPulseFrames = 90;
+  private lastSwapFrame = -999;
+  private lyraLastBeatHealFrame = -100;
+  private surfaceDropQueued = false;
+
   constructor(config: SimConfig) {
     this.config = config;
     this.rng = new SeededRNG(config.seed);
+    this.operatorProfile = getOperatorProfile(config.archive, config.chassis);
     for (const id of config.archive.discoveredLore || []) {
       this.discoveredLore.add(id);
     }
-    for (const rel of config.archive.equippedRelics || []) {
+    for (const rel of this.operatorProfile.equippedRelics || []) {
       this.equippedRelics.add(rel);
     }
     const maxBeltSlots = Math.min(3, 1 + (config.archive.infra?.beltSlots || 0));
     for (let i = 0; i < maxBeltSlots; i++) {
-      const gid = config.archive.equippedBelt?.[i] || null;
-      if (gid && (config.archive.gadgetInventory?.[gid] || 0) > 0) {
+      const gid = this.operatorProfile.equippedBelt?.[i] || null;
+      if (gid && (this.operatorProfile.gadgetInventory?.[gid] || 0) > 0) {
         this.belt[i] = gid;
       }
     }
 
     const chassisDef = CHASSIS_LIST.find((c) => c.id === config.chassis) || CHASSIS_LIST[0];
     this.personalBestRow = getBestDepth(config.archive);
-    this.tacticalMaxCooldown = Math.max(240, Math.round((chassisDef.tacticalCooldownSec ?? 14) * 60));
+    this.tacticalMaxCooldown = Math.max(360, Math.round((chassisDef.tacticalCooldownSec ?? 28) * 60));
     const upg = this.getRigUpgrades();
-    const rigLevel = Math.max(1, config.archive.rigLevel || 1);
+    const rigLevel = Math.max(1, this.operatorProfile.level || 1);
+    const tetherTier = upg.tetherTier || 0;
+    const climbBonus = this.hasRelic('REL_PITON_CLAWS') ? 1.7 : 1.0;
+    this.climbMaxStamina = Math.round((100 + tetherTier * 18 + (upg.thrusterTier || 0) * 12) * climbBonus);
+    this.climbStamina = this.climbMaxStamina;
+    const tetherRelicMult = this.hasRelic('REL_TETHER_WINCH') ? 0.78 : 1;
+    const tetherCooldownTable = [420, 360, 310, 265, 225, 190];
+    const baseTetherCd = tetherCooldownTable[Math.min(5, tetherTier)] ?? 420;
+    this.tetherMaxCooldown = Math.max(145, Math.round(baseTetherCd * tetherRelicMult));
     const artBonuses = getArtifactPermanentBonuses(config.archive);
     this.hasArchitectCrown = artBonuses.hasArchitectCrown;
     this.artifactIsoBonusMult = artBonuses.isoBonusMult;
     this.chargeSpeedMult = artBonuses.chargeSpeedMult * (this.hasRelic('REL_RESONANCE_COIL') ? 1.15 : 1);
+    for (const cId of config.archive.seenCinematicIds || []) {
+      this.seenCinematicIds.add(cId);
+    }
 
     let maxO2 =
       chassisDef.maxOxygen +
-      upg.tankTier * 15 +
-      Math.max(0, (rigLevel - 1) * 2) +
-      (config.archive.infra?.supplyDrop || 0) * 5 +
+      upg.tankTier * 8 +
+      Math.max(0, Math.min(20, rigLevel - 1)) +
+      (config.archive.infra?.supplyDrop || 0) * 4 +
       artBonuses.maxO2BonusPct;
     if (this.hasRelic('REL_GLASS_CANNON')) maxO2 = Math.round(maxO2 * 0.85);
     this.maxOxygen = maxO2;
     this.oxygen = this.maxOxygen;
     this.anvilShieldAvailable = this.hasRelic('REL_GRAV_ANCHOR');
-    let startShields = upg.armorTier >= 4 ? 2 : upg.armorTier >= 2 ? 1 : 0;
+    let startShields = upg.armorTier >= 5 ? 2 : upg.armorTier >= 3 ? 1 : 0;
     startShields += chassisDef.starterShields || 0;
     startShields += artBonuses.starterShieldBonus;
     if ((config.archive.infra?.supplyDrop || 0) >= 2) startShields += 1;
@@ -495,8 +611,8 @@ export class EstratoSimulation {
     if (this.hasRelic('REL_ARCHITECT_SHARD')) this.hasSingularityLance = true;
     this.kineticShields = startShields;
 
-    if ((upg.capacitorTier || 0) >= 5) this.overdrive = 25;
-    else if ((upg.capacitorTier || 0) >= 4) this.overdrive = 12;
+    if ((upg.capacitorTier || 0) >= 5) this.overdrive = 18;
+    else if ((upg.capacitorTier || 0) >= 4) this.overdrive = 10;
     if (this.hasRelic('REL_THERMAL_CORE')) this.overdrive = Math.min(100, this.overdrive + 30);
     if (this.hasRelic('REL_RESONANCE_COIL')) this.resonanceCharge = 35;
 
@@ -506,17 +622,29 @@ export class EstratoSimulation {
     this.depthMeters = startRow;
     this.maxDepthReached = startRow;
     this.lastIsotopeDepthMilestone = startRow;
-    this.lastBiomeMilestoneRow = Math.floor(startRow / 500) * 500;
-    this.currentStratumId = this.getStratumForRow(startRow).id;
+    const initStratum = this.getStratumForRow(startRow);
+    this.lastBiomeMilestoneRow = initStratum.depthStart;
+    this.currentStratumId = initStratum.id;
+    this.enteredStrataCinematics.add(initStratum.id);
     this.nextSeismicSealRow = Math.floor(startRow / 100) * 100 + 100;
-    this.nextBreachRow = Math.floor(startRow / 250) * 250;
-    if (this.nextBreachRow % 500 === 0) this.nextBreachRow += 250;
-    if (this.nextBreachRow <= startRow + 10) this.nextBreachRow += 500;
-    this.nextBifurcationRow = startRow < 515 ? 515 : startRow < 1515 ? 1515 : 99999;
 
-    // Unlock chapters VI-VII immediately if campaign already cleared before or starting deep
-    if ((config.archive.campaignWins || 0) > 0 || startRow >= 2500) {
+    if (config.mode === 'CAMPAIGN') {
+      const campBreaches = [260, 700, 1120, 1650, 2280, 2950, 3580, 4220, 4750];
+      this.nextBreachRow = campBreaches.find((b) => b > startRow + 10) ?? 99999;
+      this.nextBifurcationRow = startRow < 615 ? 615 : startRow < 1915 ? 1915 : 99999;
+    } else {
+      this.nextBreachRow = Math.floor(startRow / 250) * 250;
+      if (this.nextBreachRow % 500 === 0) this.nextBreachRow += 250;
+      if (this.nextBreachRow <= startRow + 10) this.nextBreachRow += 500;
+      this.nextBifurcationRow = 99999;
+    }
+
+    if ((config.archive.campaignWins || 0) > 0 || startRow >= 3200) {
       this.deepDescentUnlocked = true;
+    }
+    if (config.mode === 'CAMPAIGN' && startRow >= 3200 && startRow < 3850) {
+      this.inStratum6 = true;
+      this.stratum6CeilingRow = Math.max(3192, startRow - 14);
     }
 
     // Initial Injection infrastructure
@@ -545,9 +673,9 @@ export class EstratoSimulation {
       }
     }
 
-    // Elevator compensatory modules if starting deeper
-    if (startRow >= 500 && config.mode !== 'TRIAL') {
-      const bonusCount = Math.floor(startRow / 500);
+    // Elevator compensatory modules if starting deeper via Body Reconstruction
+    if (startRow >= 850 && config.mode !== 'TRIAL') {
+      const bonusCount = Math.min(3, Math.floor(startRow / 1100));
       for (let i = 0; i < bonusCount; i++) {
         const pool = this.getAvailableModulePool();
         if (pool.length > 0) {
@@ -563,18 +691,23 @@ export class EstratoSimulation {
       this.grid.set(r, row);
       this.maxGeneratedRow = r;
     }
-    this.gridCol = 4;
+    this.gridCol = CENTER_COL;
     this.gridRow = baseSpawnRow + 4;
-    this.targetCol = 4;
+    this.targetCol = CENTER_COL;
     this.targetRow = baseSpawnRow + 4;
     this.playerState = 'idle';
-    this.px = 4;
+    this.px = CENTER_COL;
     this.py = baseSpawnRow + 5;
     this.vx = 0;
     this.vy = 0;
     this.cameraRow = this.py;
+    this.cameraCol = CENTER_COL;
+    this.forcedPathCol = CENTER_COL;
+    this.forcedPathDir = 1;
     this.minPrunedRow = baseSpawnRow;
     this.ddaLastTierNotified = Math.floor(startRow / 350);
+    this.fluids.reset(baseSpawnRow);
+    this.enemies.reset();
     this.fx.resetScarf(this.px, this.py, this.facing);
 
     if (config.enableTutorial && config.mode !== 'DUEL' && startRow === 0) {
@@ -586,6 +719,22 @@ export class EstratoSimulation {
 
     if (config.mode !== 'CAMPAIGN' || startRow > 0) {
       this.triggerOperatorBanter('start', true);
+    }
+    if (config.mode === 'CAMPAIGN' && startRow > 0 && config.reconstructedFromElevator) {
+      const stInfo = getElevatorStationAtDepth(startRow);
+      this.enqueueCinematic({
+        id: `CINE_RECON_${startRow}_${config.seed}`,
+        kind: 'BODY_RECONSTRUCTION',
+        title: `BIO-IMPRESIÓN COMPLETADA · ${startRow}m`,
+        subtitle: stInfo ? stInfo.name : `Estación Subterránea ${startRow}m`,
+        lines: [
+          `Ensamblaje somático de ${chassisDef.name} completado con éxito mediante reservas minerales.`,
+          'Tanque de O₂ estabilizado. Retoma el descenso desde tu ascensor sellado.',
+        ],
+        accentColor: chassisDef.accentColor,
+        depth: startRow,
+        chassisId: config.chassis,
+      });
     }
   }
 
@@ -612,9 +761,184 @@ export class EstratoSimulation {
     const modCut = this.hasModule('QUA_PHASE_DASH') ? (this.hasModuleMk2('QUA_PHASE_DASH') ? 0.5 : 0.65) : 1;
     const chassisMult = this.getChassisDef().dashCooldownMult ?? 1;
     return Math.max(
-      22,
-      Math.round((DASH_COOLDOWN_FRAMES - this.getRigUpgrades().thrusterTier * 8 - relicCut) * modCut * chassisMult)
+      26,
+      Math.round((DASH_COOLDOWN_FRAMES - this.getRigUpgrades().thrusterTier * 6 - relicCut) * modCut * chassisMult)
     );
+  }
+
+  public enqueueCinematic(ev: InRunCinematicEvent): void {
+    if (this.pendingCinematic?.id === ev.id) return;
+    if (this.cinematicQueue.some((c) => c.id === ev.id)) return;
+    if (!this.pendingCinematic) {
+      this.pendingCinematic = ev;
+    } else {
+      this.cinematicQueue.push(ev);
+    }
+  }
+
+  public dismissCinematic(): string | null {
+    const done = this.pendingCinematic;
+    if (!done) return null;
+    this.seenCinematicIds.add(done.id);
+    this.pendingCinematic = this.cinematicQueue.shift() || null;
+    soundEngine.playUiClick();
+    return done.id;
+  }
+
+  public getCombinedMaterialsPool(): MaterialBag {
+    return mergeMaterialBags(this.config.archive.materials, this.materialsEarned);
+  }
+
+  public getCombinedIsotopesPool(): number {
+    return (this.config.archive.isotopes || 0) + this.isotopes + this.isotopesBanked;
+  }
+
+  public tryInteractElevatorGate(r: number, c: number): boolean {
+    const cell = this.getCell(r, c);
+    if (cell.kind !== 'ELEVATOR_GATE') return false;
+    const dDepth = cell.elevatorDepth || r;
+    const st = getElevatorStationAtDepth(dDepth) || ELEVATOR_STATIONS.find((x) => x.id === cell.elevatorId);
+    if (!st) return false;
+
+    const alreadyBuilt =
+      this.builtElevatorsInRun.includes(st.depth) ||
+      (this.config.archive.unlockedElevators || []).includes(st.depth);
+
+    if (alreadyBuilt) {
+      // Bank current run haul safely at active elevator station!
+      this.isotopesBanked += this.isotopes;
+      this.isotopes = 0;
+      for (const k of Object.keys(this.materialsEarned) as MaterialId[]) {
+        const amt = this.materialsEarned[k] || 0;
+        if (amt > 0) {
+          this.bankedMaterials[k] = (this.bankedMaterials[k] || 0) + amt;
+          this.materialsEarned[k] = 0;
+        }
+      }
+      if (!this.interactedBuiltElevators.has(st.depth)) {
+        this.interactedBuiltElevators.add(st.depth);
+        this.oxygen = Math.min(this.maxOxygen, this.oxygen + 25);
+        this.addFloatingText(c + 0.5, r - 0.5, 'ASCENSOR ACTIVO · BOTÍN A SALVO', '+25% O₂ · +100% ASEGURADO', '#38BDF8', 1.15);
+      } else {
+        this.addFloatingText(c + 0.5, r - 0.5, 'DEPÓSITO ASEGURADO', 'ISÓTOPOS Y MINERALES EN ARCHIVO', '#38BDF8');
+      }
+      soundEngine.playSeismicSeal();
+      return true;
+    }
+
+    if (this.pendingElevator?.stationId === st.id) return true;
+    this.pendingElevator = {
+      stationId: st.id,
+      depth: st.depth,
+      name: st.name,
+      zone: st.zone,
+      hidden: st.hidden,
+      isCorporateFunded: Boolean(st.isCorporateFunded),
+      isoCost: st.isoCost,
+      matCost: { ...st.matCost },
+      loreNote: st.loreNote,
+    };
+    soundEngine.playSeismicSeal();
+    return true;
+  }
+
+  public resolveElevatorPrompt(build: boolean): boolean {
+    const prompt = this.pendingElevator;
+    if (!prompt) return false;
+    this.pendingElevator = null;
+    if (!build) {
+      soundEngine.playUiClick();
+      return false;
+    }
+
+    const totalIso = this.getCombinedIsotopesPool();
+    const totalMats = this.getCombinedMaterialsPool();
+    if (totalIso < prompt.isoCost) {
+      soundEngine.playThermalDud();
+      this.addFloatingText(this.px + 0.5, this.py - 1.2, 'ISO INSUFICIENTES', `FALTAN ${prompt.isoCost - totalIso} ISO`, '#FB7185');
+      return false;
+    }
+    for (const [k, need] of Object.entries(prompt.matCost) as [MaterialId, number][]) {
+      if ((totalMats[k] || 0) < (need || 0)) {
+        soundEngine.playThermalDud();
+        this.addFloatingText(this.px + 0.5, this.py - 1.2, 'MINERALES INSUFICIENTES', undefined, '#FB7185');
+        return false;
+      }
+    }
+
+    // Spend from current run first, remainder from Archive stockpile
+    let isoLeft = prompt.isoCost;
+    const takeRunIso = Math.min(this.isotopes, isoLeft);
+    this.isotopes -= takeRunIso;
+    isoLeft -= takeRunIso;
+    const takeBankIso = Math.min(this.isotopesBanked, isoLeft);
+    this.isotopesBanked -= takeBankIso;
+    isoLeft -= takeBankIso;
+    const archiveIsoSpent = isoLeft;
+
+    const archiveMatSpent: Partial<MaterialBag> = {};
+    for (const [k, need] of Object.entries(prompt.matCost) as [MaterialId, number][]) {
+      const matId = k as MaterialId;
+      let rem = need || 0;
+      const takeRunMat = Math.min(this.materialsEarned[matId] || 0, rem);
+      this.materialsEarned[matId] = (this.materialsEarned[matId] || 0) - takeRunMat;
+      rem -= takeRunMat;
+      const takeBankMat = Math.min(this.bankedMaterials[matId] || 0, rem);
+      this.bankedMaterials[matId] = (this.bankedMaterials[matId] || 0) - takeBankMat;
+      rem -= takeBankMat;
+      if (rem > 0) {
+        archiveMatSpent[matId] = rem;
+      }
+    }
+
+    // Bank remaining run haul on elevator completion!
+    this.isotopesBanked += this.isotopes;
+    this.isotopes = 0;
+    for (const k of Object.keys(this.materialsEarned) as MaterialId[]) {
+      const remAmt = this.materialsEarned[k] || 0;
+      if (remAmt > 0) {
+        this.bankedMaterials[k] = (this.bankedMaterials[k] || 0) + remAmt;
+        this.materialsEarned[k] = 0;
+      }
+    }
+
+    if (!this.builtElevatorsInRun.includes(prompt.depth)) {
+      this.builtElevatorsInRun.push(prompt.depth);
+    }
+    this.interactedBuiltElevators.add(prompt.depth);
+    this.unlockedLoreAndStoryAfterElevator(prompt.depth);
+    this.config.onElevatorBuilt?.(prompt.depth, archiveIsoSpent, archiveMatSpent, prompt.isCorporateFunded);
+
+    this.oxygen = Math.min(this.maxOxygen, this.oxygen + 35);
+    soundEngine.playCraftSuccess();
+    this.triggerShake(4.8, 9);
+    this.fx.spawnLight(this.px + 0.5, this.py - 0.5, 4.0, '#38BDF8', 22, 0.55);
+    this.addFloatingText(CENTER_COL + 0.5, prompt.depth - 1.5, `ASCENSOR ${prompt.depth}M OPERATIVO!`, '+35% O₂ · BOTÍN GUARDADO', '#A3E635', 1.25);
+
+    const chassisDef = this.getChassisDef();
+    this.enqueueCinematic({
+      id: `CINE_ELEV_${prompt.depth}_${this.config.seed}`,
+      kind: 'ELEVATOR_BUILT',
+      title: `COMPUERTA ${prompt.depth}M ENSAMBLADA`,
+      subtitle: prompt.name,
+      lines: [
+        `${chassisDef.callsign} sella los rieles hidráulicos de la ${prompt.name}. Punto de control registrado en la red del Pozo 09.`,
+        prompt.isCorporateFunded
+          ? 'Kit Inicial completado. Desde esta cota todo ascensor y reconstrucción dependerá de tu extracción.'
+          : 'Tus minerales y cápsulas quedan asegurados al 100% en este nodo.',
+      ],
+      accentColor: '#38BDF8',
+      depth: prompt.depth,
+      chassisId: this.config.chassis,
+    });
+    return true;
+  }
+
+  private unlockedLoreAndStoryAfterElevator(depth: number): void {
+    this.unlockLoreFragment('LORE_33_ASCENSORES');
+    if (depth === 350) {
+      this.tryTriggerStoryByEvent('ELEVATOR_BUILT_FIRST');
+    }
   }
 
   public get comboTimerRatio(): number {
@@ -632,11 +956,11 @@ export class EstratoSimulation {
     if (this.overdriveTimer > 0) return;
     const upg = this.getRigUpgrades();
     const capMult =
-      (1 + (upg.capacitorTier || 0) * 0.15 + (this.hasRelic('REL_THERMAL_CORE') ? 0.2 : 0)) *
+      (1 + (upg.capacitorTier || 0) * 0.08 + (this.hasRelic('REL_THERMAL_CORE') ? 0.2 : 0)) *
       this.chargeSpeedMult;
     const chassisMult = this.getChassisDef().overdriveGainMult ?? 1;
     const prev = this.overdrive;
-    this.overdrive = Math.min(100, this.overdrive + amount * capMult * chassisMult * 0.42);
+    this.overdrive = Math.min(100, this.overdrive + amount * capMult * chassisMult * 0.24);
     if (prev < 100 && this.overdrive >= 100) {
       this.fx.addFloatingText(
         this.px + 0.5,
@@ -653,22 +977,24 @@ export class EstratoSimulation {
   private addIsotopes(amount: number, fromChain = false): number {
     const magTier = this.getRigUpgrades().magnetTier || 0;
     let mult = this.activeMutators.includes('CRYSTAL_FAULT') ? 2 : 1;
-    if (this.overdriveTimer > 0) mult *= 1.5;
+    if (this.overdriveTimer > 0) mult *= 1.4;
     if (this.hasOvercharge('OC_GOLD_FEVER')) mult *= 2;
     if (this.hasRelic('REL_MAGNET_HEART')) mult *= 1.25;
     if (this.activeFever?.type === 'GOLD_RUSH') mult *= 1.4;
     if (fromChain) mult *= 1 + (this.getChassisDef().isotopeChainBonus ?? 0);
-    mult *= 1 + Math.min(0.4, magTier * 0.08);
+    mult *= 1 + Math.min(0.25, magTier * 0.05);
     mult *= 1 + (this.getStyleMultiplier() - 1) * 0.5;
     mult *= this.artifactIsoBonusMult;
     const depthScale =
-      this.depthMeters >= 800
-        ? 1.75
-        : this.depthMeters >= 450
-          ? 1.45
-          : this.depthMeters >= 200
-            ? 1.15
-            : 0.85;
+      this.depthMeters >= 3200
+        ? 1.5
+        : this.depthMeters >= 1800
+          ? 1.3
+          : this.depthMeters >= 900
+            ? 1.1
+            : this.depthMeters >= 400
+              ? 0.9
+              : 0.65;
     mult *= depthScale;
     const finalAmt = Math.max(1, Math.round(amount * mult));
     this.isotopes += finalAmt;
@@ -680,19 +1006,149 @@ export class EstratoSimulation {
   }
 
   public getRigUpgrades(): RigUpgrades {
-    const raw = (this.config.archive.rigUpgrades || {}) as Partial<RigUpgrades>;
-    return {
-      drillTier: raw.drillTier ?? 0,
-      thrusterTier: raw.thrusterTier ?? 0,
-      tankTier: raw.tankTier ?? 0,
-      armorTier: raw.armorTier ?? 0,
-      capacitorTier: raw.capacitorTier ?? 0,
-      magnetTier: raw.magnetTier ?? 0,
-    };
+    return normalizeRigUpgrades(this.operatorProfile?.rigUpgrades || this.config.archive.rigUpgrades);
   }
 
   public getRigLevel(): number {
-    return Math.max(1, this.config.archive.rigLevel || 1);
+    return Math.max(1, this.operatorProfile?.level || this.config.archive.rigLevel || 1);
+  }
+
+  public getEquippedCosmetics(): OperatorCosmetics {
+    return this.operatorProfile?.equippedCosmetics || { ...DEFAULT_OPERATOR_COSMETICS };
+  }
+
+  private getBlockMaterialPhysics(kind: Cell['kind']): {
+    wobbleMult: number;
+    gravMult: number;
+    maxFallMult: number;
+    initSpeed: number;
+    crushPower: number;
+  } {
+    switch (kind) {
+      case 'GRAVEL':
+        return { wobbleMult: 0, gravMult: 1.38, maxFallMult: 1.25, initSpeed: 8.5, crushPower: 1 };
+      case 'HEAVY_ORE':
+        return { wobbleMult: 0.52, gravMult: 1.65, maxFallMult: 1.45, initSpeed: 7.6, crushPower: 3 };
+      case 'SLAG':
+      case 'CRYO_SLAG':
+        return { wobbleMult: 0.7, gravMult: 1.35, maxFallMult: 1.25, initSpeed: 6.4, crushPower: 2 };
+      case 'CRYSTAL':
+      case 'GEODE':
+      case 'PRISM_CORE':
+      case 'PYRITE_CHARGE':
+        return { wobbleMult: 0.62, gravMult: 1.2, maxFallMult: 1.15, initSpeed: 6.0, crushPower: 1 };
+      case 'MAGMA_NODE':
+      case 'ACID_VAT':
+        return { wobbleMult: 1.05, gravMult: 1.12, maxFallMult: 1.08, initSpeed: 5.2, crushPower: 1 };
+      case 'POROUS_SPONGE':
+      case 'BIO_SPORE':
+      case 'GAS_POCKET':
+      case 'OXYGEN':
+        return { wobbleMult: 0.72, gravMult: 0.54, maxFallMult: 0.6, initSpeed: 3.6, crushPower: 0 };
+      case 'PHASE':
+        return { wobbleMult: 0.82, gravMult: 0.96, maxFallMult: 1.0, initSpeed: 5.4, crushPower: 1 };
+      default:
+        return { wobbleMult: 0.76, gravMult: 1.2, maxFallMult: 1.2, initSpeed: 6.2, crushPower: 1 };
+    }
+  }
+
+  public getTetherRange(): number {
+    return (
+      2.4 +
+      (this.getRigUpgrades().tetherTier || 0) * 0.52 +
+      (this.hasRelic('REL_TETHER_WINCH') ? 1.2 : 0)
+    );
+  }
+
+  public getTetherMaterialStatus(
+    r: number,
+    c: number
+  ): {
+    ok: boolean;
+    mode: 'ANCHOR' | 'FRAGILE_ANCHOR' | 'OXYGEN' | 'ENEMY' | 'HAZARD' | 'UNANCHORABLE';
+    reason?: string;
+  } {
+    const hitEnemy = this.enemies.entities.find(
+      (e) => Math.hypot(e.x - (c + 0.5), e.y - 0.5 - (r + 0.5)) <= 1.15
+    );
+    if (hitEnemy) return { ok: true, mode: 'ENEMY' };
+
+    if (c < 0 || c >= GRID_COLS || r < this.minPrunedRow) {
+      return { ok: false, mode: 'UNANCHORABLE', reason: 'SIN ANCLAJE' };
+    }
+    const cell = this.getCell(r, c);
+    if (cell.state === 'EMPTY' || cell.state === 'IGNITING' || cell.state === 'DETONATING') {
+      return { ok: false, mode: 'UNANCHORABLE', reason: 'SIN CONSISTENCIA' };
+    }
+    if (cell.kind === 'OXYGEN') return { ok: true, mode: 'OXYGEN' };
+
+    const tetherTier = this.getRigUpgrades().tetherTier || 0;
+    switch (cell.kind) {
+      case 'GRAVEL':
+        return { ok: false, mode: 'UNANCHORABLE', reason: 'GRAVA SUELTA · SIN AGARRE' };
+      case 'POROUS_SPONGE':
+        return { ok: false, mode: 'UNANCHORABLE', reason: 'ESPONJA BLANDA · DESGARRA' };
+      case 'BIO_SPORE':
+        return { ok: false, mode: 'UNANCHORABLE', reason: 'ESPORA BLANDA · RESBALA' };
+      case 'GAS_POCKET':
+        return { ok: false, mode: 'UNANCHORABLE', reason: 'GAS · SIN CONSISTENCIA' };
+      case 'GRAV_WELL':
+      case 'BOUNCE_PAD':
+        return { ok: false, mode: 'UNANCHORABLE', reason: 'MATERIAL INESTABLE · NO ANCLA' };
+      case 'ACID_VAT':
+        return { ok: false, mode: 'HAZARD', reason: 'ÁCIDO · CORROE CABLE' };
+      case 'SHOCK_MINE':
+        return { ok: false, mode: 'HAZARD', reason: 'MINA · DESCARGA ELÉCTRICA' };
+      case 'CRYSTAL':
+      case 'PYRITE_CHARGE':
+        if (tetherTier < 1) {
+          return { ok: false, mode: 'UNANCHORABLE', reason: 'CUARZO FRÁGIL · REQ. GARFIO I' };
+        }
+        return { ok: true, mode: 'FRAGILE_ANCHOR' };
+      case 'MAGMA_NODE':
+        if (tetherTier < 3) {
+          return { ok: false, mode: 'UNANCHORABLE', reason: 'MAGMA VISCOSO · REQ. GARFIO III' };
+        }
+        return { ok: true, mode: 'ANCHOR' };
+      case 'PHASE':
+        if (tetherTier < 4) {
+          return { ok: false, mode: 'UNANCHORABLE', reason: 'FASE INCORPÓREA · REQ. GARFIO IV' };
+        }
+        return { ok: true, mode: 'ANCHOR' };
+      default:
+        return { ok: true, mode: 'ANCHOR' };
+    }
+  }
+
+  public getEffectiveTimeScale(): number {
+    if (!this.cinematicSlowMoEnabled) return 1.0;
+    if (this.finished || this.pendingStory || this.pendingElevator || this.pendingCinematic) return 1.0;
+    return Math.max(0.28, Math.min(1.0, this.timeScale));
+  }
+
+  public triggerCinematicMoment(
+    title: string,
+    subtitle: string,
+    color: string,
+    slowScale = 0.42,
+    zoomBoost = 0.06,
+    hitstop = 2,
+    barsFrames = 0
+  ): void {
+    if (this.cinematicSlowMoEnabled) {
+      this.timeScale = Math.min(this.timeScale, Math.max(0.28, slowScale));
+      if (hitstop > 0) this.hitstopFrames = Math.max(this.hitstopFrames, hitstop);
+    }
+    this.chromaticAberration = Math.max(this.chromaticAberration, 0.75);
+    this.pulseCamZoom(zoomBoost);
+    if (barsFrames > 0) this.cinematicBarsTimer = Math.max(this.cinematicBarsTimer, barsFrames);
+    this.cinematicCallout = {
+      title,
+      subtitle,
+      color,
+      timer: 56,
+      maxTimer: 56,
+    };
   }
 
   public setDynamicDifficulty(descentSpeedMult: number, blockDensityBoost: number): void {
@@ -706,7 +1162,7 @@ export class EstratoSimulation {
 
   public getOverdriveMaxDuration(): number {
     const capTier = this.getRigUpgrades().capacitorTier || 0;
-    return OVERDRIVE_DURATION_FRAMES + capTier * 48;
+    return OVERDRIVE_DURATION_FRAMES + capTier * 24;
   }
 
   public addCamTrauma(amount: number): void {
@@ -865,12 +1321,24 @@ export class EstratoSimulation {
     if (this.config.mode === 'CAMPAIGN' && this.nextBifurcationRow <= horizon) {
       out.push({ kind: 'BIFURCATION', depth: this.nextBifurcationRow, label: 'Bifurcación', color: '#FB923C' });
     }
+    if (this.config.mode === 'CAMPAIGN') {
+      for (const st of ELEVATOR_STATIONS) {
+        if (st.depth > cur && st.depth <= horizon) {
+          out.push({
+            kind: 'ELEVATOR',
+            depth: st.depth,
+            label: st.hidden ? 'Ascensor Oculto' : 'Estación Ascensor',
+            color: '#FACC15',
+          });
+        }
+      }
+    }
 
     const bossThresholds =
       this.config.mode === 'TRIAL' && this.config.trialId === 'BOSS_RUSH'
         ? [120, 240, 360, 480, 600]
-        : this.config.mode === 'CAMPAIGN' || this.config.mode === 'ENDLESS'
-          ? [500, 1000, 1500, 2000, 2500, 3500]
+        : this.config.mode === 'CAMPAIGN'
+          ? [600, 1250, 1900, 2550, 3200, 4450, 5000]
           : [];
     for (const bRow of bossThresholds) {
       if (!this.defeatedGuardians.has(bRow) && bRow > cur && bRow <= horizon) {
@@ -885,6 +1353,22 @@ export class EstratoSimulation {
 
   private emitDestruction(r: number, c: number, color: string, basePoints: number, kind: string): void {
     this.recordMineralStats(kind, r);
+    // Reveal any concealed adjacent Elevator Gate uncovered by drilling/blasting
+    for (const [dr, dc] of [
+      [-1, 0],
+      [1, 0],
+      [0, -1],
+      [0, 1],
+    ]) {
+      const nc = c + dc;
+      const nr = r + dr;
+      if (nc < 0 || nc >= GRID_COLS || nr < 0) continue;
+      const adj = this.getCell(nr, nc);
+      if (adj.kind === 'ELEVATOR_GATE' && adj.elevatorHidden) {
+        adj.elevatorHidden = false;
+        this.addFloatingText(nc + 0.5, nr - 0.5, '¡COMPUERTA DE ASCENSOR HALLADA!', undefined, '#38BDF8', 1.15);
+      }
+    }
     this.comboCount += 1;
     this.checkFeverProgress('DRILL', 1);
     const baseWin = Math.max(96, 156 - this.comboCount * 2);
@@ -915,8 +1399,8 @@ export class EstratoSimulation {
     const feverMult = this.activeFever?.type === 'GOLD_RUSH' ? 1.5 : 1;
     const pts = Math.round(basePoints * mult * overdriveMult * prismRelicMult * styleMult * feverMult);
     this.score += pts;
-    this.addOverdrive(1 + Math.min(2, Math.floor(mult / 3)));
-    this.addResonance(1.1);
+    this.addOverdrive(0.8 + Math.min(1.5, Math.floor(mult / 3) * 0.5));
+    this.addResonance(0.65);
 
     if (this.hasModule('PAR_BIO_FILTER')) {
       this.bioFilterBlockCount++;
@@ -948,6 +1432,7 @@ export class EstratoSimulation {
       Math.min(1.5, 0.95 + mult * 0.06)
     );
     this.fx.spawnCellularBurst(c + 0.5, r + 0.5, 'SAND', color, mult >= 3 ? 6 : 4, 0.09);
+    this.fx.spawnBlockShatter(r, c, color, kind, mult);
 
     this.destructionEvents.push({
       id: ++this.destructionSeq,
@@ -1040,10 +1525,10 @@ export class EstratoSimulation {
 
   public getEffectiveMoveSpeedMult(): number {
     const upg = this.getRigUpgrades();
-    const lvlBonus = Math.min(0.15, Math.max(0, this.getRigLevel() - 1) * 0.015);
-    const ddaTempoBonus = 1 + (this.dynamicDescentSpeedMult - 1) * 0.28;
-    const odMult = this.overdriveTimer > 0 ? 1.2 : 1;
-    return this.getChassisDef().moveSpeedMult * (1 + upg.thrusterTier * 0.08 + lvlBonus) * ddaTempoBonus * odMult;
+    const lvlBonus = Math.min(0.12, Math.max(0, this.getRigLevel() - 1) * 0.01);
+    const ddaTempoBonus = 1 + (this.dynamicDescentSpeedMult - 1) * 0.25;
+    const odMult = this.overdriveTimer > 0 ? 1.15 : 1;
+    return this.getChassisDef().moveSpeedMult * (1 + upg.thrusterTier * 0.05 + lvlBonus) * ddaTempoBonus * odMult;
   }
 
   public getEffectiveParryFrames(): number {
@@ -1068,20 +1553,14 @@ export class EstratoSimulation {
   }
 
   public getStratumForRow(row: number): StratumPalette {
-    if (this.config.mode === 'CAMPAIGN' && row >= 3000) {
-      return STRATA[6];
-    }
-    if (row >= 2500 && (this.inStratum6 || this.config.mode === 'CAMPAIGN')) {
-      return STRATA[5];
-    }
-    if (this.config.mode === 'ENDLESS' && row >= 2500) {
-      const cycle = Math.floor((row - 2500) / 500) % STRATA.length;
+    if (this.config.mode === 'ENDLESS' && row >= 5000) {
+      const cycle = Math.floor((row - 5000) / 625) % STRATA.length;
       return STRATA[cycle];
     }
     for (const s of STRATA) {
       if (row >= s.depthStart && row < s.depthEnd) return s;
     }
-    return STRATA[4];
+    return STRATA[STRATA.length - 1];
   }
 
   public getCurrentWobbleFrames(row: number): number {
@@ -1129,10 +1608,35 @@ export class EstratoSimulation {
     if (match) this.presentStoryTransmission(match);
   }
 
+  public dismissStoryImmediately(): void {
+    const st = this.pendingStory;
+    if (!st) return;
+    if (st.choices && st.choices.length > 0) return;
+    this.resolvePendingStory();
+  }
+
   public resolvePendingStory(choiceId?: string): void {
     const st = this.pendingStory;
     if (!st) return;
     this.pendingStory = null;
+
+    if (st.id === 'ST_01_PROLOGUE' && !this.config.reconstructedFromElevator) {
+      const chassisDef = this.getChassisDef();
+      this.enqueueCinematic({
+        id: `CINE_DROP_${this.config.seed}`,
+        kind: 'SURFACE_DROP',
+        title: 'DESCENSO INICIAL · POZO 09',
+        subtitle: `Operador ${chassisDef.callsign} en línea`,
+        lines: [
+          'Cápsula de inserción liberada. La Dirección ha transferido el Kit de Ascensor de 350m.',
+          'Administra cada permuta y cada gota de O₂. Allá abajo nadie volverá a rescatarte.',
+        ],
+        accentColor: chassisDef.accentColor,
+        depth: Math.max(0, this.depthMeters),
+        chassisId: this.config.chassis,
+      });
+    }
+
     if (!choiceId || !st.choices) return;
 
     this.storyChoicesMade[st.id] = choiceId;
@@ -1158,11 +1662,11 @@ export class EstratoSimulation {
     } else if (choiceId === 'CH_DESCEND_DEEP') {
       this.deepDescentUnlocked = true;
       this.inStratum6 = true;
-      this.stratum6CeilingRow = Math.max(2492, this.py - 14);
+      this.stratum6CeilingRow = Math.max(3192, this.py - 14);
       this.discoveredCodex.add('STRATUM_6');
       this.addMaterial('eter', 4);
       this.oxygen = Math.min(this.maxOxygen, this.oxygen + 40);
-      this.addFloatingText(4.5, 2496, 'COMPUERTA FORZADA', 'RUMBO AL HORIZONTE 3500m', '#C084FC');
+      this.addFloatingText(4.5, 3196, 'COMPUERTA FORZADA', 'RUMBO AL HORIZONTE 5000m', '#C084FC');
     } else if (choiceId === 'CH_EXTRACT_VICTORY') {
       this.triggerVictory(false);
     } else if (choiceId === 'CH_BIO_HARVEST') {
@@ -1213,6 +1717,33 @@ export class EstratoSimulation {
       this.kineticShields += 1;
       this.score += 500;
       this.addFloatingText(4.5, this.py - 1.5, '+55% O₂ · +1 ESCUDO', 'RESERVA ABISAL', '#38BDF8');
+    } else if (choiceId === 'CH_AQUIFER_SIPHON') {
+      this.addIsotopes(35);
+      this.addMaterial('cuarzo', 4);
+      this.addOverdrive(15);
+      this.addFloatingText(4.5, this.py - 1.5, '+35 ISO · +4 CUARZO · +15% OVR', 'DESTILADO GEOTÉRMICO', '#38BDF8');
+    } else if (choiceId === 'CH_AQUIFER_PURGE') {
+      this.oxygen = Math.min(this.maxOxygen, this.oxygen + 30);
+      this.kineticShields += 1;
+      this.addFloatingText(4.5, this.py - 1.5, '+30% O₂ · +1 ESCUDO', 'VÁLVULAS SELLADAS', '#4ADE80');
+    } else if (choiceId === 'CH_DRONE_HIJACK') {
+      this.addResonance(45);
+      this.addIsotopes(40);
+      this.addFloatingText(4.5, this.py - 1.5, '+45% RES · +40 ISO', 'TELEMETRÍA DE DRON', '#C084FC');
+    } else if (choiceId === 'CH_DRONE_SCRAP') {
+      this.kineticShields += 2;
+      this.addMaterial('titanio', 4);
+      this.addFloatingText(4.5, this.py - 1.5, '+2 ESCUDOS · +4 TITANIO', 'DESGUACE TÁCTICO', '#FACC15');
+    } else if (choiceId === 'CH_SAPPER_AMBUSHCUT') {
+      this.addOverdrive(60);
+      this.rerollsRemaining += 1;
+      this.addIsotopes(30);
+      this.tetherCooldown = 0;
+      this.addFloatingText(4.5, this.py - 1.5, '+60% OVR · GARFIO LISTO · +30 ISO', 'CONTRAATAQUE XENO', '#F97316');
+    } else if (choiceId === 'CH_SAPPER_REINFORCE') {
+      this.oxygen = Math.min(this.maxOxygen, this.oxygen + 40);
+      this.kineticShields += 2;
+      this.addFloatingText(4.5, this.py - 1.5, '+40% O₂ · +2 ESCUDOS', 'PRESIÓN REFORZADA', '#A3E635');
     }
     soundEngine.playUiClick();
   }
@@ -1319,6 +1850,81 @@ export class EstratoSimulation {
         this.resonanceCharge = 100;
         this.triggerOperatorResonance();
         break;
+      case 'GAD_CRYO_SIPHON': {
+        this.oxygen = Math.min(this.maxOxygen, this.oxygen + 15);
+        this.oxygenFreezeTimer = Math.max(this.oxygenFreezeTimer, 180);
+        this.fluids.emitSplash(this.px + 0.5, this.py, F_CRYO, 18);
+        for (let cc = Math.max(0, pCol - 1); cc <= Math.min(GRID_COLS - 1, pCol + 1); cc++) {
+          this.fluids.seedPool(Math.max(this.minPrunedRow + 1, pRow - 1), cc, F_CRYO, 4, 3, 0.9);
+        }
+        for (const ent of this.enemies.entities) {
+          if (Math.hypot(ent.x - (this.px + 0.5), ent.y - this.py) <= 5.5) {
+            ent.frozenTimer = Math.max(ent.frozenTimer, 240);
+          }
+        }
+        this.fx.spawnCellularBurst(this.px + 0.5, this.py - 0.5, 'CRYO', '#67E8F9', 18, 0.14);
+        this.addFloatingText(this.px + 0.5, this.py - 1.2, 'CRIO-SIFÓN ACTIVADO', '+15% O₂ · HOSTILES HELADOS', '#67E8F9');
+        soundEngine.playCryoVent(pCol);
+        break;
+      }
+      case 'GAD_EMP_PULSE': {
+        this.enemies.projectiles = [];
+        let stunnedCount = 0;
+        for (const ent of this.enemies.entities) {
+          if (Math.hypot(ent.x - (this.px + 0.5), ent.y - this.py) <= 11) {
+            ent.shieldFront = false;
+            ent.state = 'STUNNED';
+            ent.stateTimer = 240;
+            ent.hitFlash = 10;
+            stunnedCount++;
+          }
+        }
+        this.fx.spawnBlastWave({
+          x: this.px + 0.5,
+          y: this.py - 0.5,
+          radius: 0.5,
+          maxRadius: 7.5,
+          life: 18,
+          maxLife: 18,
+          color: '#38BDF8',
+        });
+        this.triggerShake(4.5, 8);
+        soundEngine.playDetonate(2, pCol);
+        this.addFloatingText(
+          this.px + 0.5,
+          this.py - 1.2,
+          'PULSO EMP TÁCTICO!',
+          stunnedCount > 0 ? `${stunnedCount} HOSTILES ATURDIDOS` : 'PROYECTILES ANULADOS',
+          '#38BDF8'
+        );
+        break;
+      }
+      case 'GAD_ACID_FLASK': {
+        for (let cc = Math.max(0, pCol - 1); cc <= Math.min(GRID_COLS - 1, pCol + 1); cc++) {
+          this.fluids.seedPool(pRow + 1, cc, F_ACID, 4, 4, 0.92);
+        }
+        this.fluids.emitSplash(this.px + 0.5, this.py + 0.3, F_ACID, 16);
+        this.fx.spawnCellularBurst(this.px + 0.5, this.py, 'ACID', '#4ADE80', 14, 0.12);
+        soundEngine.playAcidMelt(pCol);
+        this.addFloatingText(this.px + 0.5, this.py - 1.2, 'FRASCO ÁCIDO LIBERADO', 'CORROSIÓN ACTIVA', '#4ADE80');
+        break;
+      }
+      case 'GAD_GRAPPLE_ANCHOR': {
+        this.playerState = 'falling';
+        this.isFallingPlayer = true;
+        this.playerFallRows = 0;
+        this.vy = -15.5;
+        this.tetherCooldown = 0;
+        this.climbStamina = this.climbMaxStamina;
+        this.oxygen = Math.min(this.maxOxygen, this.oxygen + 15);
+        this.invulnTimer = Math.max(this.invulnTimer, 45);
+        this.setActionPose('GRAPPLE_REEL', 18);
+        this.fx.spawnCellularBurst(this.px + 0.5, this.py - 0.5, 'SPARK', '#38BDF8', 14, 0.15);
+        soundEngine.playClimb();
+        this.addFloatingText(this.px + 0.5, this.py - 1.2, 'ANCLA PROPULSORA!', 'GARFIO + PITONES 100%', '#FACC15');
+        break;
+      }
+        break;
     }
     return true;
   }
@@ -1346,6 +1952,15 @@ export class EstratoSimulation {
       prev.fallOffset = 0;
       prev.fallDistance = 0;
       prev.wobbleTimer = 0;
+      prev.artifactId = undefined;
+      prev.echoModuleId = undefined;
+      prev.mineArmed = false;
+      prev.mineTimer = undefined;
+      prev.nearMatch = false;
+      prev.clusterId = 0;
+      prev.hitFlash = 0;
+      prev.bounceAnim = 0;
+      prev.landBounce = 0;
     }
     row[c] = cell;
   }
@@ -1370,13 +1985,12 @@ export class EstratoSimulation {
     const row: Cell[] = Array.from({ length: GRID_COLS }, () => makeEmptyCell());
 
     // Special structural rows:
-    // 1. Breach Chamber at odd 250m (250, 750, 1250, 1750, 2250) in CAMPAIGN/ENDLESS
-    if (
-      (this.config.mode === 'CAMPAIGN' || this.config.mode === 'ENDLESS') &&
-      r > 10 &&
-      r % 250 === 0 &&
-      r % 500 !== 0
-    ) {
+    // 1. Breach Chamber at curated CAMPAIGN_BREACH_ROWS or odd 250m in ENDLESS
+    const isCampaignBreach =
+      this.config.mode === 'CAMPAIGN' && (CAMPAIGN_BREACH_ROWS as readonly number[]).includes(r);
+    const isEndlessBreach =
+      this.config.mode === 'ENDLESS' && r > 10 && r % 250 === 0 && r % 500 !== 0;
+    if (isCampaignBreach || isEndlessBreach) {
       // Clear 3 rows above for breathing room
       for (let clearR = r - 3; clearR < r; clearR++) {
         const prev = this.grid.get(clearR);
@@ -1384,14 +1998,10 @@ export class EstratoSimulation {
           for (let c = 0; c < GRID_COLS; c++) prev[c] = makeEmptyCell();
         }
       }
-      // Build 3 crystal breach gates (cols 0-2, 3-5, 6-8) with solid rivet dividers
+      // Build 3 crystal breach gates across 13 cols (0-3, 4-8, 9-12)
       for (let c = 0; c < GRID_COLS; c++) {
-        const gateIdx = Math.floor(c / 3);
+        const gateIdx = c < 4 ? 0 : c <= 8 ? 1 : 2;
         const cell = makeEmptyCell();
-        if (c === 2 || c === 5) {
-          // Wait: let's make cols 0,1 gate 0; col 2 divider? No, 3 gates of 3 cols!
-          // Make all 3 cols of each gate drillable breach seals!
-        }
         cell.state = 'SOLID';
         cell.kind = 'BREACH_SEAL';
         cell.color = gateIdx;
@@ -1403,11 +2013,11 @@ export class EstratoSimulation {
       return;
     }
 
-    // 2. Bifurcation at 515m / 1515m (immediately following Warden 500m / Forge 1500m)
+    // 2. Bifurcation at 615m / 1915m (immediately following Warden 600m / Forge 1900m)
     if (
       this.config.mode === 'CAMPAIGN' &&
       r > 10 &&
-      (r === 515 || r === 1515)
+      (r === 615 || r === 1915)
     ) {
       for (let clearR = r - 3; clearR < r; clearR++) {
         const prev = this.grid.get(clearR);
@@ -1417,14 +2027,14 @@ export class EstratoSimulation {
       }
       for (let c = 0; c < GRID_COLS; c++) {
         const cell = makeEmptyCell();
-        if (c === 4) {
+        if (c === CENTER_COL) {
           cell.state = 'SOLID';
           cell.kind = 'RIVET';
           cell.hp = 99;
         } else {
           cell.state = 'SOLID';
           cell.kind = 'BIFURCATION_SEAL';
-          cell.bifurcationSide = c < 4 ? 'LEFT' : 'RIGHT';
+          cell.bifurcationSide = c < CENTER_COL ? 'LEFT' : 'RIGHT';
           cell.hp = 1;
         }
         row[c] = cell;
@@ -1433,10 +2043,9 @@ export class EstratoSimulation {
       return;
     }
 
-    // 3. Guardian Arena Floor Locks (Campaign 500/1000/1500/2000/2500/3500 or Boss Rush Trial)
+    // 3. Guardian Arena Floor Locks (Campaign 600/1250/1900/2550/3200/4450/5000 or Boss Rush Trial)
     const isBossLockRow =
-      (this.config.mode === 'CAMPAIGN' &&
-        (r === 500 || r === 1000 || r === 1500 || r === 2000 || r === 2500 || r === 3500)) ||
+      (this.config.mode === 'CAMPAIGN' && (CAMPAIGN_BOSS_ROWS as readonly number[]).includes(r)) ||
       (this.config.mode === 'TRIAL' &&
         this.config.trialId === 'BOSS_RUSH' &&
         (r === 120 || r === 240 || r === 360 || r === 480 || r === 600));
@@ -1452,29 +2061,117 @@ export class EstratoSimulation {
       return;
     }
 
-    // 3b. Sculpted Adventure Treasure Chambers (~every 360m, away from breach/boss locks)
+    // 3a. Elevator Checkpoint Stations (visible 350m + hidden concealed pocket gates 850m..4600m)
+    const elevStation = this.config.mode === 'CAMPAIGN' ? getElevatorStationAtDepth(r) : undefined;
+    if (elevStation) {
+      const gateCol =
+        elevStation.side === 'LEFT'
+          ? elevStation.hidden
+            ? 0
+            : 2
+          : elevStation.side === 'RIGHT'
+            ? elevStation.hidden
+              ? GRID_COLS - 1
+              : GRID_COLS - 3
+            : CENTER_COL;
+      const isAlreadyBuilt =
+        this.builtElevatorsInRun.includes(elevStation.depth) ||
+        (this.config.archive.unlockedElevators || []).includes(elevStation.depth);
+      const isConcealed = elevStation.hidden && !isAlreadyBuilt;
+
+      if (!isConcealed) {
+        for (let clrR = r - 2; clrR < r; clrR++) {
+          const prev = this.grid.get(clrR);
+          if (prev) {
+            for (let cc = CENTER_COL - 3; cc <= CENTER_COL + 3; cc++) prev[cc] = makeEmptyCell();
+          }
+        }
+      } else {
+        const aboveRow = this.grid.get(r - 1);
+        if (aboveRow) {
+          const coverKind: CellState = elevStation.depth >= 1450 ? 'CRYO_SLAG' : 'HEAVY_ORE';
+          const coverHp = elevStation.depth >= 1450 ? 2 : 3;
+          const roof = makeEmptyCell();
+          roof.state = 'SOLID';
+          roof.kind = coverKind;
+          roof.hp = coverHp;
+          aboveRow[gateCol] = roof;
+          if (gateCol === 0) {
+            const sideCover = makeEmptyCell();
+            sideCover.state = 'SOLID';
+            sideCover.kind = 'SLAG';
+            sideCover.hp = this.getChassisDef().slagHits;
+            aboveRow[1] = sideCover;
+          } else if (gateCol === GRID_COLS - 1) {
+            const sideCover = makeEmptyCell();
+            sideCover.state = 'SOLID';
+            sideCover.kind = 'SLAG';
+            sideCover.hp = this.getChassisDef().slagHits;
+            aboveRow[GRID_COLS - 2] = sideCover;
+          }
+        }
+      }
+
+      for (let c = 0; c < GRID_COLS; c++) {
+        const cell = makeEmptyCell();
+        if (c === gateCol) {
+          cell.state = 'SOLID';
+          cell.kind = 'ELEVATOR_GATE';
+          cell.hp = 999;
+          cell.elevatorId = elevStation.id;
+          cell.elevatorDepth = elevStation.depth;
+          cell.elevatorHidden = isConcealed;
+        } else if (isConcealed && Math.abs(c - gateCol) === 1) {
+          cell.state = 'SOLID';
+          cell.kind = elevStation.depth >= 1450 ? 'CRYO_SLAG' : 'HEAVY_ORE';
+          cell.hp = elevStation.depth >= 1450 ? 2 : 3;
+        } else if ((c === 0 || c === GRID_COLS - 1) && c !== gateCol) {
+          cell.state = 'SOLID';
+          cell.kind = 'SLAG';
+          cell.hp = this.getChassisDef().slagHits;
+        } else {
+          cell.state = 'SOLID';
+          cell.kind = c === CENTER_COL && !isConcealed ? 'CRYSTAL' : 'SOLID';
+          cell.color = (c + r) % colorCount;
+          cell.hp = 1;
+        }
+        row[c] = cell;
+      }
+      this.rowMeta.set(r, {
+        archetype: 'STANDARD',
+        bannerText: isConcealed ? undefined : `ESTACIÓN ${elevStation.depth}m`,
+        bannerColor: isConcealed ? undefined : '#38BDF8',
+        secretHint: isConcealed,
+      });
+      this.grid.set(r, row);
+      return;
+    }
+
+    // 3b. Sculpted Adventure Treasure Chambers (~every 360m, away from breach/boss/elevator locks)
     if (
       r > 80 &&
       r % 360 === 0 &&
       r % 250 !== 0 &&
       r % 500 !== 0 &&
+      !(this.config.mode === 'CAMPAIGN' && (CAMPAIGN_BREACH_ROWS as readonly number[]).includes(r)) &&
+      !(this.config.mode === 'CAMPAIGN' && (CAMPAIGN_BOSS_ROWS as readonly number[]).includes(r)) &&
       this.config.mode !== 'DUEL'
     ) {
       const prev = this.grid.get(r - 1);
       if (prev) {
-        for (let cc = 3; cc <= 5; cc++) prev[cc] = makeEmptyCell();
+        for (let cc = CENTER_COL - 1; cc <= CENTER_COL + 1; cc++) prev[cc] = makeEmptyCell();
       }
       for (let c = 0; c < GRID_COLS; c++) {
         const cell = makeEmptyCell();
-        if (c === 4) {
+        if (c === CENTER_COL) {
           cell.state = 'SOLID';
           cell.kind = 'TREASURE_CACHE';
           cell.hp = 1;
-        } else if (c === 3 || c === 5) {
+        } else if (c === CENTER_COL - 1 || c === CENTER_COL + 1) {
           cell.state = 'SOLID';
           cell.kind = 'GEODE';
           cell.hp = 1;
-        } else if (c === 2 || c === 6) {
+        } else if (c === CENTER_COL - 2 || c === CENTER_COL + 2) {
           cell.state = 'SOLID';
           cell.kind = r >= 700 ? 'SHOCK_MINE' : 'SLAG';
           cell.hp = r >= 700 ? 1 : this.getChassisDef().slagHits;
@@ -1490,15 +2187,16 @@ export class EstratoSimulation {
       return;
     }
 
-    // 4. Unique Biome Transition Strata Layer surrounding every 500m milestone (e.g. 500m, 1000m, 1500m, 2000m...)
-    const distFromMilestone = Math.min(r % 500, 500 - (r % 500));
-    if (r >= 488 && distFromMilestone <= 6) {
-      const incoming = this.getStratumForRow(Math.round(r / 500) * 500 + 5);
-      const outgoing = this.getStratumForRow(Math.max(0, Math.round(r / 500) * 500 - 10));
+    // 4. Unique Biome Transition Strata Layer surrounding each Stratum boundary (450m, 950m, 1500m, ... 4150m)
+    const horizonStratum = STRATA.find((st) => st.depthStart > 0 && Math.abs(r - st.depthStart) <= 5);
+    if (horizonStratum) {
+      const distFromMilestone = Math.abs(r - horizonStratum.depthStart);
+      const incoming = horizonStratum;
+      const outgoing = STRATA.find((s) => s.id === horizonStratum.id - 1) || stratum;
       for (let c = 0; c < GRID_COLS; c++) {
         const cell = makeEmptyCell();
         // Sculpted central geode arch pocket on the immediate threshold rows
-        if (distFromMilestone <= 1 && c >= 3 && c <= 5 && r % 500 !== 0) {
+        if (distFromMilestone <= 1 && c >= CENTER_COL - 2 && c <= CENTER_COL + 2 && r !== horizonStratum.depthStart) {
           row[c] = cell;
           continue;
         }
@@ -1522,13 +2220,13 @@ export class EstratoSimulation {
         cell.hp = 1;
         row[c] = cell;
       }
-      // Guarantee O2 cryo vent right past the biome threshold (dist === 4 above or after)
-      if (r % 500 === 4) {
+      // Guarantee O2 cryo vent right past the biome threshold
+      if (r === horizonStratum.depthStart + 3) {
         const vent = makeEmptyCell();
         vent.state = 'SOLID';
         vent.kind = 'OXYGEN';
         vent.hp = 1;
-        row[4] = vent;
+        row[CENTER_COL] = vent;
       }
       this.grid.set(r, row);
       return;
@@ -1537,20 +2235,20 @@ export class EstratoSimulation {
     // Normal procedural organic stratum generation scaled dynamically with depth density boost
     const densityBoost = this.dynamicBlockDensityBoost;
     const slagDensity =
-      (this.activeMutators.includes('HEAVY_SLAG') ? 0.14 : 0.04 + (stratum.id - 1) * 0.02) +
-      densityBoost * 0.48;
+      (this.activeMutators.includes('HEAVY_SLAG') ? 0.14 : 0.04 + (stratum.id - 1) * 0.022) +
+      densityBoost * 0.45;
     const crystalChance =
-      (stratum.id === 2 || this.config.ascension >= 2 || this.activeMutators.includes('CRYSTAL_FAULT')
+      (stratum.id === 2 || stratum.id >= 6 || this.config.ascension >= 2 || this.activeMutators.includes('CRYSTAL_FAULT')
         ? this.activeMutators.includes('CRYSTAL_FAULT')
           ? 0.2
           : 0.09
         : 0) +
       densityBoost * 0.22;
-    const conductorChance = stratum.id === 3 ? 0.075 + densityBoost * 0.14 : densityBoost > 0.12 ? 0.025 : 0;
-    const rivetChance = stratum.id === 4 ? 0.065 + densityBoost * 0.08 : stratum.id >= 5 ? 0.04 + densityBoost * 0.08 : 0;
-    const phaseChance = stratum.id === 5 ? 0.14 + densityBoost * 0.12 : 0;
+    const conductorChance = stratum.id === 3 || stratum.id >= 7 ? 0.075 + densityBoost * 0.14 : densityBoost > 0.12 ? 0.025 : 0;
+    const rivetChance = stratum.id === 4 ? 0.065 + densityBoost * 0.08 : stratum.id >= 5 ? 0.045 + densityBoost * 0.08 : 0;
+    const phaseChance = stratum.id === 5 || stratum.id >= 7 ? 0.14 + densityBoost * 0.12 : 0;
 
-    // Procedural Subterranean Room Archetype Planner (tunnels, narrows, caverns, vaults, halls)
+    // Procedural Subterranean Room Archetype Planner (13-col wide grottoes, fissures, chokes, vaults & swaps)
     let rowArch: RoomArchetype = 'STANDARD';
     let roomBanner: string | undefined;
     let roomBannerColor: string | undefined;
@@ -1560,30 +2258,79 @@ export class EstratoSimulation {
       if (this.roomRowsLeft <= 0) {
         if (this.activeRoomArchetype !== 'STANDARD') {
           this.activeRoomArchetype = 'STANDARD';
-          this.roomRowsLeft = this.rng.int(5, 8);
+          this.roomRowsLeft = this.rng.int(4, 7);
         } else {
           const rRoll = this.rng.next();
-          if (r > 30 && rRoll < 0.16) {
+          if (r > 160 && rRoll < 0.24) {
+            const pRoll = rRoll / 0.24;
+            if (pRoll < 0.25) {
+              this.activeRoomArchetype = 'SWAP_LOCK_VAULT';
+              this.roomRowsLeft = 4;
+              roomBanner = 'ESCLUSA DE PERMUTA';
+              roomBannerColor = '#C084FC';
+            } else if (pRoll < 0.5) {
+              this.activeRoomArchetype = 'PRISM_BRIDGE_PUZZLE';
+              this.roomRowsLeft = 4;
+              roomBanner = 'PUENTE PRISMÁTICO';
+              roomBannerColor = '#38BDF8';
+            } else if (pRoll < 0.75) {
+              this.activeRoomArchetype = 'MINE_CORRIDOR_PUZZLE';
+              this.roomRowsLeft = 5;
+              roomBanner = 'PASILLO DE MINAS';
+              roomBannerColor = '#FB7185';
+            } else {
+              this.activeRoomArchetype = 'GRAVITY_KEY_SHAFT';
+              this.roomRowsLeft = 5;
+              roomBanner = 'CÁMARA GRAVITATORIA';
+              roomBannerColor = '#FBBF24';
+            }
+          } else if (r > 32 && rRoll < 0.34) {
+            this.activeRoomArchetype = 'ABYSSAL_GROTTO';
+            this.roomRowsLeft = 9;
+            roomBanner = 'GRUTA ABISAL';
+            roomBannerColor = '#38BDF8';
+          } else if (r > 40 && rRoll < 0.44) {
+            this.activeRoomArchetype = 'TECTONIC_NARROWING';
+            this.roomRowsLeft = 8;
+            roomBanner = 'ESTRECHAMIENTO TECTÓNICO';
+            roomBannerColor = '#FB7185';
+          } else if (r > 75 && rRoll < 0.54) {
+            this.activeRoomArchetype = 'TECTONIC_FISSURE';
+            this.roomRowsLeft = 8;
+            roomBanner = 'GRIETA TECTÓNICA';
+            roomBannerColor = '#F97316';
+          } else if (r > 110 && rRoll < 0.63) {
+            this.activeRoomArchetype = 'COMPACTION_CHAMBER';
+            this.roomRowsLeft = 6;
+            roomBanner = 'CÁMARA DE COMPACTACIÓN';
+            roomBannerColor = '#E11D48';
+          } else if (r > 140 && rRoll < 0.72) {
+            this.activeRoomArchetype = 'LABYRINTH_CHOKE';
+            this.roomRowsLeft = 9;
+            this.forcedPathCol = this.rng.next() < 0.5 ? 2 : GRID_COLS - 4;
+            roomBanner = 'LABERINTO OBLIGADO';
+            roomBannerColor = '#C084FC';
+          } else if (r > 30 && rRoll < 0.79) {
             this.activeRoomArchetype = 'SECRET_VAULT';
             this.roomRowsLeft = 4;
             roomBanner = 'BÓVEDA OCULTA';
             roomBannerColor = '#FACC15';
-          } else if (rRoll < 0.34) {
+          } else if (rRoll < 0.85) {
             this.activeRoomArchetype = 'NARROWS';
             this.roomRowsLeft = 7;
             roomBanner = 'ESTRECHAMIENTO';
             roomBannerColor = '#F97316';
-          } else if (rRoll < 0.52) {
+          } else if (rRoll < 0.90) {
             this.activeRoomArchetype = 'TWIN_TUNNELS';
             this.roomRowsLeft = 7;
             roomBanner = 'TÚNELES GEMELOS';
             roomBannerColor = '#38BDF8';
-          } else if (rRoll < 0.70) {
+          } else if (rRoll < 0.94) {
             this.activeRoomArchetype = 'OPEN_CAVERN';
             this.roomRowsLeft = 7;
             roomBanner = 'CAVERNA ABIERTA';
             roomBannerColor = '#A3E635';
-          } else if (rRoll < 0.86) {
+          } else if (rRoll < 0.97) {
             this.activeRoomArchetype = 'ZIGZAG_CORRIDOR';
             this.roomRowsLeft = 8;
             roomBanner = 'GALERÍA EN ZIGZAG';
@@ -1597,7 +2344,14 @@ export class EstratoSimulation {
         }
       }
       rowArch = this.activeRoomArchetype;
-      secretHint = rowArch === 'SECRET_VAULT';
+      secretHint =
+        rowArch === 'SECRET_VAULT' ||
+        rowArch === 'ABYSSAL_GROTTO' ||
+        rowArch === 'COMPACTION_CHAMBER' ||
+        rowArch === 'SWAP_LOCK_VAULT' ||
+        rowArch === 'PRISM_BRIDGE_PUZZLE' ||
+        rowArch === 'MINE_CORRIDOR_PUZZLE' ||
+        rowArch === 'GRAVITY_KEY_SHAFT';
       this.rowMeta.set(r, {
         archetype: rowArch,
         bannerText: roomBanner,
@@ -1606,30 +2360,52 @@ export class EstratoSimulation {
       });
     }
 
+    // Gentle drift of forced path column in open shafts (fissures/labyrinths control their own path)
+    if (rowArch === 'STANDARD' && r % 4 === 0) {
+      if (this.forcedPathCol <= 2) this.forcedPathDir = 1;
+      else if (this.forcedPathCol >= GRID_COLS - 3) this.forcedPathDir = -1;
+      else if (this.rng.next() < 0.35) this.forcedPathDir = (this.rng.next() < 0.5 ? -1 : 1);
+      this.forcedPathCol = Math.max(2, Math.min(GRID_COLS - 3, this.forcedPathCol + this.forcedPathDir));
+    }
+
     // Architectural Slag Beam / Arch chance (scales tighter with DDA block density)
     const beamProb = Math.min(0.92, 0.65 + densityBoost * 1.1);
     const makeSlagBeam = r > 14 && r % 14 === 0 && this.rng.next() < beamProb;
-    const beamStart = makeSlagBeam ? this.rng.int(0, GRID_COLS - 4) : -1;
-    const beamLen = makeSlagBeam ? this.rng.int(2, 3) : 0;
+    const beamStart = makeSlagBeam ? this.rng.int(1, GRID_COLS - 5) : -1;
+    const beamLen = makeSlagBeam ? this.rng.int(2, 4) : 0;
 
-    // Crafted 3-Turn Tutorial Layout (rows 5..12) when tutorial is active
+    // Crafted 3-Turn Tutorial Layout (rows 5..9 across 13 columns centered at CENTER_COL) when tutorial is active
     if (this.tutorialStep > 0 && r >= 5 && r <= 12) {
+      const makeTutBedrock = (): Cell => {
+        const b = makeEmptyCell();
+        b.state = 'SOLID';
+        b.kind = 'BEDROCK';
+        b.hp = 14;
+        b.maxHp = 14;
+        return b;
+      };
       if (r === 5) {
-        // Row 5: clean 1-block platform to drill through (Step 1)
+        // Row 5: clean 1-block platform at CENTER_COL to drill through (Step 1) with sturdy beams & outer bedrock
         for (let c = 0; c < GRID_COLS; c++) {
+          if (c <= 1 || c >= GRID_COLS - 2) {
+            row[c] = makeTutBedrock();
+            continue;
+          }
           const cell = makeEmptyCell();
           cell.state = 'SOLID';
-          cell.kind = 'SOLID';
-          cell.color = c % 4;
+          cell.kind = c === CENTER_COL ? 'SOLID' : 'SUPPORT_BEAM';
+          cell.color = c === CENTER_COL ? 0 : -1;
+          cell.hp = 1;
           row[c] = cell;
         }
         this.grid.set(r, row);
         return;
       }
       if (r === 6) {
-        // Row 6: open corridor with walls on edges so player drops smoothly onto the Step 2 puzzle
         for (let c = 0; c < GRID_COLS; c++) {
-          if (c === 0 || c === GRID_COLS - 1) {
+          if (c <= 1 || c >= GRID_COLS - 2) {
+            row[c] = makeTutBedrock();
+          } else if (c === 2 || c === GRID_COLS - 3) {
             const cell = makeEmptyCell();
             cell.state = 'SOLID';
             cell.kind = 'SOLID';
@@ -1641,9 +2417,13 @@ export class EstratoSimulation {
         return;
       }
       if (r === 7) {
-        // Row 7: symmetric 3-block wings [1,2,3] & [5,6,7] around col 4 -> either Q or E from col 4 ignites 4!
-        const pattern = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+        // Symmetric 3-block wings [3,4,5] & [7,8,9] around CENTER_COL=6 -> Q or E from col 6 ignites 4!
+        const pattern = [2, 1, 2, 0, 0, 0, 1, 0, 0, 0, 2, 1, 2];
         for (let c = 0; c < GRID_COLS; c++) {
+          if (c <= 1 || c >= GRID_COLS - 2) {
+            row[c] = makeTutBedrock();
+            continue;
+          }
           const cell = makeEmptyCell();
           cell.state = 'SOLID';
           cell.kind = 'SOLID';
@@ -1654,25 +2434,31 @@ export class EstratoSimulation {
         return;
       }
       if (r === 8) {
-        // Row 8: O2 capsule in col 4 right beneath the ignited chute, alternating colors 2/3 so row 7 never merges vertically
         for (let c = 0; c < GRID_COLS; c++) {
+          if (c <= 1 || c >= GRID_COLS - 2) {
+            row[c] = makeTutBedrock();
+            continue;
+          }
           const cell = makeEmptyCell();
           cell.state = 'SOLID';
-          cell.kind = c === 4 ? 'OXYGEN' : 'SOLID';
-          cell.color = c === 4 ? -1 : c % 2 === 0 ? 2 : 3;
+          cell.kind = c === CENTER_COL ? 'OXYGEN' : 'SOLID';
+          cell.color = c === CENTER_COL ? -1 : c % 2 === 0 ? 2 : 3;
           row[c] = cell;
         }
         this.grid.set(r, row);
         return;
       }
       if (r === 9) {
-        // Row 9: solid landing floor with 2 Slag blocks on left to introduce armored Basalt Slag
         for (let c = 0; c < GRID_COLS; c++) {
+          if (c <= 1 || c >= GRID_COLS - 2) {
+            row[c] = makeTutBedrock();
+            continue;
+          }
           const cell = makeEmptyCell();
           cell.state = 'SOLID';
-          cell.kind = c >= 1 && c <= 2 ? 'SLAG' : 'SOLID';
-          cell.color = c >= 1 && c <= 2 ? -1 : c % 2 === 0 ? 1 : 0;
-          cell.hp = c >= 1 && c <= 2 ? this.getChassisDef().slagHits : 1;
+          cell.kind = c >= 3 && c <= 4 ? 'SLAG' : 'SOLID';
+          cell.color = c >= 3 && c <= 4 ? -1 : c % 2 === 0 ? 1 : 0;
+          cell.hp = c >= 3 && c <= 4 ? this.getChassisDef().slagHits : 1;
           row[c] = cell;
         }
         this.grid.set(r, row);
@@ -1684,10 +2470,20 @@ export class EstratoSimulation {
       const cell = makeEmptyCell();
 
       // Guarantee safe starting landing platform at r === 5 (or startDepth + 5)
-      if (r === 5) {
+      if (r === 5 || (this.config.startDepth && r === this.config.startDepth + 5)) {
         cell.state = 'SOLID';
         cell.kind = 'SOLID';
         cell.color = (c + r) % colorCount;
+        row[c] = cell;
+        continue;
+      }
+
+      // Outer crust Bedrock buttress veins deeper in the shaft (never blocks main path)
+      if (r > 240 && (c === 0 || c === GRID_COLS - 1) && this.rng.next() < 0.24) {
+        cell.state = 'SOLID';
+        cell.kind = 'BEDROCK';
+        cell.hp = 14;
+        cell.maxHp = 14;
         row[c] = cell;
         continue;
       }
@@ -1748,20 +2544,20 @@ export class EstratoSimulation {
       const isGravelTrial = this.config.mode === 'TRIAL' && this.config.trialId === 'GRAVEL_AVALANCHE';
       const isVolatileTrial = this.config.mode === 'TRIAL' && this.config.trialId === 'VOLATILE_CHAIN';
 
-      const geodeChance = r > 12 && stratum.id <= 7 ? 0.024 : 0;
-      const cryoVentChance = stratum.id >= 2 && stratum.id <= 7 ? 0.016 : 0;
-      const magmaNodeChance = (stratum.id >= 3 && stratum.id <= 7) || isVolatileTrial ? (isVolatileTrial ? 0.055 : 0.016) : 0;
-      const gravelChance = r > 14 ? (isGravelTrial ? 0.14 : stratum.id <= 5 ? 0.024 : 0.014) : 0;
+      const geodeChance = r > 12 && stratum.id <= 8 ? 0.024 : 0;
+      const cryoVentChance = stratum.id >= 2 && stratum.id <= 8 ? 0.016 : 0;
+      const magmaNodeChance = (stratum.id >= 3 && stratum.id <= 8) || isVolatileTrial ? (isVolatileTrial ? 0.055 : 0.016) : 0;
+      const gravelChance = r > 14 ? (isGravelTrial ? 0.14 : stratum.id <= 6 ? 0.024 : 0.016) : 0;
       const bounceChance = r > 40 ? (isGravelTrial ? 0.055 : 0.016) : 0;
-      const resonanceVeinChance = r > 24 && stratum.id <= 7 ? 0.02 : 0;
-      const supportBeamChance = r > 18 && stratum.id <= 7 ? 0.016 : 0;
+      const resonanceVeinChance = r > 24 && stratum.id <= 8 ? 0.02 : 0;
+      const supportBeamChance = r > 18 && stratum.id <= 8 ? 0.016 : 0;
       const gasChance = r > 320 || isVolatileTrial ? (isVolatileTrial ? 0.075 : 0.022) : 0;
-      const acidChance = r > 520 ? 0.016 : 0;
-      const gravChance = r > 1100 ? 0.014 : 0;
-      const mineBase = r > 800 || isVolatileTrial ? (isVolatileTrial ? 0.032 : 0.015) : 0;
+      const acidChance = r > 520 ? 0.018 : 0;
+      const gravChance = r > 1100 ? 0.016 : 0;
+      const mineBase = r > 800 || isVolatileTrial ? (isVolatileTrial ? 0.032 : 0.017) : 0;
       const mineChance = mineBase * (this.hasOvercharge('OC_TESLA_COIL') ? 2 : 1);
       const cacheRandomChance = r > 90 && r % 47 === 0 ? 0.02 : 0;
-      const prismChance = r > 110 && stratum.id <= 7 ? (this.directorMode === 'APEX_CHALLENGE' ? 0.024 : 0.013) : 0;
+      const prismChance = r > 110 && stratum.id <= 8 ? (this.directorMode === 'APEX_CHALLENGE' ? 0.024 : 0.013) : 0;
       const pyriteChance =
         r > 130 || isVolatileTrial
           ? isVolatileTrial
@@ -1770,14 +2566,14 @@ export class EstratoSimulation {
               ? 0.026
               : 0.018
           : 0;
-      const magnetChance = r > 240 && stratum.id <= 7 ? 0.013 : 0;
-      const cryoSlagChance = r > 320 && stratum.id <= 7 ? 0.018 : 0;
-      const seismicBellChance = r > 400 && stratum.id <= 7 ? (this.directorMode === 'APEX_CHALLENGE' ? 0.02 : 0.013) : 0;
+      const magnetChance = r > 240 && stratum.id <= 8 ? 0.014 : 0;
+      const cryoSlagChance = r > 320 && stratum.id <= 8 ? 0.022 : 0;
+      const seismicBellChance = r > 400 && stratum.id <= 8 ? (this.directorMode === 'APEX_CHALLENGE' ? 0.02 : 0.013) : 0;
       const bioSporeChance =
-        r > 480 && stratum.id <= 7
+        r > 480 && stratum.id <= 8
           ? 0.018
           : r > 45 && this.directorMode === 'MERCY_DROP'
-            ? 0.026
+            ? 0.022
             : 0;
 
       let acc = specialBase;
@@ -1917,7 +2713,7 @@ export class EstratoSimulation {
       }
     }
 
-    // Apply Non-Linear Room Sculpting while guaranteeing passability & anti-pit safety
+    // Apply Non-Linear 13-Col Room Sculpting while guaranteeing passability & anti-pit safety
     if (rowArch !== 'STANDARD') {
       const makeCell = (kind: CellState, hp = 1, col = -1): Cell => {
         const mc = makeEmptyCell();
@@ -1925,51 +2721,164 @@ export class EstratoSimulation {
         mc.kind = kind;
         mc.hp = hp;
         mc.color = col;
+        if (kind === 'BEDROCK') mc.maxHp = hp;
         return mc;
       };
+      const makeBedrock = () => makeCell('BEDROCK', 14);
+      const slagHp = this.getChassisDef().slagHits;
+
       if (rowArch === 'NARROWS') {
-        if (r % 2 === 0) {
-          row[0] = makeCell('SLAG', this.getChassisDef().slagHits);
-          row[GRID_COLS - 1] = makeCell('SLAG', this.getChassisDef().slagHits);
+        for (const bc of [0, 1, 2, GRID_COLS - 3, GRID_COLS - 2, GRID_COLS - 1]) {
+          row[bc] = r % 2 === 0 ? makeBedrock() : makeCell('SLAG', slagHp);
         }
-        row[1] = makeCell('SLAG', this.getChassisDef().slagHits);
-        row[GRID_COLS - 2] = makeCell('SLAG', this.getChassisDef().slagHits);
-        if (r % 3 !== 0) row[4] = makeEmptyCell();
+        row[3] = makeCell('SLAG', slagHp);
+        row[GRID_COLS - 4] = makeCell('SLAG', slagHp);
+        if (r % 3 !== 0) row[CENTER_COL] = makeEmptyCell();
       } else if (rowArch === 'TWIN_TUNNELS') {
-        row[4] = r % 3 === 0 ? makeCell('SUPPORT_BEAM', 1) : makeCell('SLAG', this.getChassisDef().slagHits);
+        row[0] = makeBedrock();
+        row[GRID_COLS - 1] = makeBedrock();
+        row[CENTER_COL] = r % 3 === 0 ? makeCell('SUPPORT_BEAM', 1) : makeBedrock();
         if (r % 4 !== 0) {
-          row[2] = makeEmptyCell();
-          row[6] = makeEmptyCell();
+          row[CENTER_COL - 3] = makeEmptyCell();
+          row[CENTER_COL + 3] = makeEmptyCell();
         }
       } else if (rowArch === 'ZIGZAG_CORRIDOR') {
         const zigLeft = Math.floor(r / 3) % 2 === 0;
         if (zigLeft) {
-          for (let zc = 0; zc <= 3; zc++) row[zc] = makeCell('SLAG', this.getChassisDef().slagHits);
-          if (r % 3 === 1) row[6] = makeEmptyCell();
+          for (let zc = 0; zc <= 5; zc++) row[zc] = zc <= 2 ? makeBedrock() : makeCell('SLAG', slagHp);
+          if (r % 3 === 1) row[CENTER_COL + 3] = makeEmptyCell();
+          this.forcedPathCol = CENTER_COL + 3;
         } else {
-          for (let zc = 5; zc < GRID_COLS; zc++) row[zc] = makeCell('SLAG', this.getChassisDef().slagHits);
-          if (r % 3 === 1) row[2] = makeEmptyCell();
+          for (let zc = GRID_COLS - 6; zc < GRID_COLS; zc++) row[zc] = zc >= GRID_COLS - 3 ? makeBedrock() : makeCell('SLAG', slagHp);
+          if (r % 3 === 1) row[CENTER_COL - 3] = makeEmptyCell();
+          this.forcedPathCol = CENTER_COL - 3;
         }
       } else if (rowArch === 'OPEN_CAVERN') {
         const isBridgeRow = this.roomRowsLeft % 4 === 1;
         if (!isBridgeRow) {
-          for (let cc = 2; cc <= 6; cc++) {
+          for (let cc = 2; cc <= GRID_COLS - 3; cc++) {
             if (row[cc].kind === 'OXYGEN' || row[cc].kind === 'RESONANCE_VEIN') continue;
             row[cc] = makeEmptyCell();
           }
           if (this.roomRowsLeft % 2 === 0) {
             row[1] = makeCell('SUPPORT_BEAM', 1);
-            row[7] = makeCell('SUPPORT_BEAM', 1);
+            row[GRID_COLS - 2] = makeCell('SUPPORT_BEAM', 1);
           }
         } else {
-          row[4] = makeCell('SOLID', 1, r % colorCount);
+          row[CENTER_COL] = makeCell('SOLID', 1, r % colorCount);
+        }
+      } else if (rowArch === 'TECTONIC_NARROWING') {
+        // Bedrock walls close progressively inward toward forcedPathCol then reopen
+        const phase = Math.abs(this.roomRowsLeft - 4.5); // 3.5 -> 0.5 -> 3.5
+        const halfOpen = Math.max(1, Math.round(1 + phase * 1.1));
+        const fc = this.forcedPathCol;
+        for (let cc = 0; cc < GRID_COLS; cc++) {
+          if (Math.abs(cc - fc) > halfOpen) {
+            row[cc] = Math.abs(cc - fc) > halfOpen + 1 ? makeBedrock() : makeCell('SLAG', slagHp);
+          } else if (cc === fc && r % 3 !== 0) {
+            row[cc] = makeEmptyCell();
+          }
+        }
+        if (this.roomRowsLeft === 4) {
+          row[fc] = makeCell('RESONANCE_VEIN', 1);
+        }
+      } else if (rowArch === 'ABYSSAL_GROTTO') {
+        // Expansive 11-column subterranean chamber encouraging horizontal camera panning!
+        if (this.roomRowsLeft >= 8 || this.roomRowsLeft <= 1) {
+          row[0] = makeBedrock();
+          row[1] = makeBedrock();
+          row[GRID_COLS - 2] = makeBedrock();
+          row[GRID_COLS - 1] = makeBedrock();
+        } else {
+          const isStepBridge = this.roomRowsLeft === 5;
+          for (let cc = 1; cc <= GRID_COLS - 2; cc++) {
+            if (!isStepBridge) {
+              if (row[cc].kind === 'OXYGEN' || row[cc].kind === 'RESONANCE_VEIN') continue;
+              row[cc] = makeEmptyCell();
+            }
+          }
+          row[0] = makeCell('SUPPORT_BEAM', 1);
+          row[GRID_COLS - 1] = makeCell('SUPPORT_BEAM', 1);
+          if (this.roomRowsLeft === 7) {
+            row[2] = makeCell('CRYSTAL', 1, r % colorCount);
+            row[GRID_COLS - 3] = makeCell('GEODE', 1);
+          } else if (this.roomRowsLeft === 3) {
+            const wingCol = (r >> 3) % 2 === 0 ? 1 : GRID_COLS - 2;
+            row[wingCol] = makeCell('TREASURE_CACHE', 1);
+            row[CENTER_COL] = makeCell('OXYGEN', 1);
+          } else if (this.roomRowsLeft === 2) {
+            row[2] = makeCell('HEAVY_ORE', 3, 0);
+            row[GRID_COLS - 3] = makeCell('HEAVY_ORE', 3, 1 % colorCount);
+          }
+        }
+      } else if (rowArch === 'TECTONIC_FISSURE') {
+        // Winding 3-cell open fault line framed on both sides by near-unbreakable Bedrock
+        if (this.forcedPathCol <= 2) this.forcedPathDir = 1;
+        else if (this.forcedPathCol >= GRID_COLS - 3) this.forcedPathDir = -1;
+        this.forcedPathCol = Math.max(2, Math.min(GRID_COLS - 3, this.forcedPathCol + this.forcedPathDir));
+        const fc = this.forcedPathCol;
+        for (let cc = 0; cc < GRID_COLS; cc++) {
+          const dist = Math.abs(cc - fc);
+          if (dist >= 3) {
+            row[cc] = makeBedrock();
+          } else if (dist === 2) {
+            row[cc] = makeCell('SLAG', slagHp);
+          } else if (cc === fc && r % 2 === 0) {
+            row[cc] = makeEmptyCell();
+          } else {
+            row[cc] = makeCell(r % 5 === 0 && cc === fc ? 'CRYSTAL' : 'SOLID', 1, (cc + r) % colorCount);
+          }
+        }
+      } else if (rowArch === 'COMPACTION_CHAMBER') {
+        row[0] = makeBedrock();
+        row[1] = makeBedrock();
+        row[GRID_COLS - 2] = makeBedrock();
+        row[GRID_COLS - 1] = makeBedrock();
+        if (this.roomRowsLeft === 5) {
+          row[3] = makeCell('GRAVEL', 1);
+          row[CENTER_COL] = makeCell('HEAVY_ORE', 3, 0);
+          row[GRID_COLS - 4] = makeCell('GRAVEL', 1);
+        } else if (this.roomRowsLeft === 3) {
+          for (let cc = 3; cc <= GRID_COLS - 4; cc++) row[cc] = makeEmptyCell();
+        } else if (this.roomRowsLeft === 1) {
+          row[CENTER_COL - 1] = makeCell('GEODE', 1);
+          row[CENTER_COL] = makeCell('RESONANCE_VEIN', 1);
+          row[CENTER_COL + 1] = makeCell('CRYO_SLAG', 2);
+        }
+      } else if (rowArch === 'LABYRINTH_CHOKE') {
+        // Alternating horizontal galleries and forced Bedrock shelves with a single 2-col choke gate!
+        const stage = (9 - this.roomRowsLeft) % 3;
+        if (stage === 0 || stage === 1) {
+          // Open transverse corridor so player can run across to align under next gate
+          if (stage === 1 && this.roomRowsLeft < 8) {
+            this.forcedPathCol = this.forcedPathCol < CENTER_COL ? this.rng.int(8, 10) : this.rng.int(2, 4);
+          }
+          for (let cc = 1; cc <= GRID_COLS - 2; cc++) {
+            row[cc] = makeEmptyCell();
+          }
+          row[0] = makeBedrock();
+          row[GRID_COLS - 1] = makeBedrock();
+          if (stage === 0) {
+            row[CENTER_COL] = makeCell('SUPPORT_BEAM', 1);
+          }
+        } else {
+          // Forced Bedrock floor shelf with only a 2-col breakable choke at [fc, fc+1]
+          const fc = Math.max(1, Math.min(GRID_COLS - 3, this.forcedPathCol));
+          for (let cc = 0; cc < GRID_COLS; cc++) {
+            if (cc === fc || cc === fc + 1) {
+              row[cc] = cc === fc ? makeCell('SLAG', slagHp) : makeCell('SOLID', 1, r % colorCount);
+            } else {
+              row[cc] = makeBedrock();
+            }
+          }
         }
       } else if (rowArch === 'SECRET_VAULT') {
         const leftSide = (r >> 3) % 2 === 0;
-        const gateCol = leftSide ? 2 : 6;
-        const vaultInner = leftSide ? [0, 1] : [7, 8];
-        row[gateCol] =
-          this.roomRowsLeft === 2 ? makeCell('SUPPORT_BEAM', 1) : makeCell('SLAG', this.getChassisDef().slagHits);
+        const gateCol = leftSide ? 3 : GRID_COLS - 4;
+        const vaultInner = leftSide ? [1, 2] : [GRID_COLS - 3, GRID_COLS - 2];
+        row[0] = makeBedrock();
+        row[GRID_COLS - 1] = makeBedrock();
+        row[gateCol] = this.roomRowsLeft === 2 ? makeCell('SUPPORT_BEAM', 1) : makeCell('SLAG', slagHp);
         if (this.roomRowsLeft === 2) {
           row[vaultInner[1]] = makeCell('TREASURE_CACHE', 1);
           row[vaultInner[0]] = makeCell('RESONANCE_VEIN', 1);
@@ -1979,13 +2888,85 @@ export class EstratoSimulation {
         }
       } else if (rowArch === 'MINING_HALL') {
         if (this.roomRowsLeft % 2 === 0) {
-          row[2] = makeCell('SUPPORT_BEAM', 1);
-          row[6] = makeCell('SUPPORT_BEAM', 1);
+          row[3] = makeCell('SUPPORT_BEAM', 1);
+          row[GRID_COLS - 4] = makeCell('SUPPORT_BEAM', 1);
         }
         if (this.roomRowsLeft === 3) {
-          row[4] = makeCell('RESONANCE_VEIN', 1);
-        } else if (row[4].state !== 'EMPTY' && row[4].kind === 'SOLID') {
-          row[4] = makeCell('CRYSTAL', 1, r % colorCount);
+          row[CENTER_COL] = makeCell('RESONANCE_VEIN', 1);
+        } else if (row[CENTER_COL].state !== 'EMPTY' && row[CENTER_COL].kind === 'SOLID') {
+          row[CENTER_COL] = makeCell('CRYSTAL', 1, r % colorCount);
+        }
+      } else if (rowArch === 'SWAP_LOCK_VAULT') {
+        const cA = (r >> 2) % colorCount;
+        const cB = (cA + 1) % colorCount;
+        if (this.roomRowsLeft === 3) {
+          for (let cc = CENTER_COL - 2; cc <= CENTER_COL + 2; cc++) row[cc] = makeEmptyCell();
+          row[0] = makeBedrock();
+          row[GRID_COLS - 1] = makeBedrock();
+        } else if (this.roomRowsLeft === 2) {
+          for (let cc = 0; cc < CENTER_COL - 2; cc++) row[cc] = cc === 0 ? makeBedrock() : makeCell('SLAG', slagHp);
+          row[CENTER_COL - 2] = makeCell('SOLID', 1, cA);
+          row[CENTER_COL - 1] = makeCell('SOLID', 1, cA);
+          row[CENTER_COL] = makeCell('SOLID', 1, cB);
+          row[CENTER_COL + 1] = makeCell('SOLID', 1, cA);
+          row[CENTER_COL + 2] = makeCell('CRYSTAL', 1, cA);
+          for (let cc = CENTER_COL + 3; cc < GRID_COLS; cc++) row[cc] = cc === GRID_COLS - 1 ? makeBedrock() : makeCell('SLAG', slagHp);
+        } else if (this.roomRowsLeft === 1) {
+          row[CENTER_COL] = makeCell('TREASURE_CACHE', 1);
+          row[CENTER_COL - 1] = makeCell('GEODE', 1);
+          row[CENTER_COL + 1] = makeCell('OXYGEN', 1);
+        }
+      } else if (rowArch === 'PRISM_BRIDGE_PUZZLE') {
+        const cP = r % colorCount;
+        const cQ = (cP + 2) % colorCount;
+        if (this.roomRowsLeft === 3) {
+          row[CENTER_COL - 1] = makeEmptyCell();
+          row[CENTER_COL] = makeEmptyCell();
+          row[CENTER_COL + 1] = makeEmptyCell();
+        } else if (this.roomRowsLeft === 2) {
+          row[CENTER_COL - 3] = makeCell('SLAG', slagHp);
+          row[CENTER_COL - 2] = makeCell('SOLID', 1, cP);
+          row[CENTER_COL - 1] = makeCell('SOLID', 1, cP);
+          row[CENTER_COL] = makeCell('PRISM_CORE', 1);
+          row[CENTER_COL + 1] = makeCell('SOLID', 1, cQ);
+          row[CENTER_COL + 2] = makeCell('SOLID', 1, cP);
+          row[CENTER_COL + 3] = makeCell('SLAG', slagHp);
+        } else if (this.roomRowsLeft === 1) {
+          row[CENTER_COL] = makeCell('RESONANCE_VEIN', 1);
+        }
+      } else if (rowArch === 'MINE_CORRIDOR_PUZZLE') {
+        const cM = (r >> 1) % colorCount;
+        const cN = (cM + 1) % colorCount;
+        if (this.roomRowsLeft % 2 === 0) {
+          row[2] = makeCell('SHOCK_MINE', 1);
+          row[GRID_COLS - 3] = makeCell('SHOCK_MINE', 1);
+          row[CENTER_COL - 2] = makeCell('SOLID', 1, cM);
+          row[CENTER_COL - 1] = makeCell('SOLID', 1, cM);
+          row[CENTER_COL] = makeCell('SOLID', 1, cN);
+          row[CENTER_COL + 1] = makeCell('SOLID', 1, cM);
+          row[CENTER_COL + 2] = makeCell('SOLID', 1, cM);
+        } else if (this.roomRowsLeft === 1) {
+          row[CENTER_COL] = makeCell('GEODE', 1);
+        }
+      } else if (rowArch === 'GRAVITY_KEY_SHAFT') {
+        const cG = (r + 1) % colorCount;
+        const cH = (cG + 1) % colorCount;
+        if (this.roomRowsLeft === 4) {
+          row[CENTER_COL - 2] = makeCell('HEAVY_ORE', 3);
+          row[CENTER_COL + 2] = makeCell('HEAVY_ORE', 3);
+          row[CENTER_COL - 1] = makeCell('GRAVEL', 1);
+          row[CENTER_COL + 1] = makeCell('GRAVEL', 1);
+          row[CENTER_COL] = makeCell('SUPPORT_BEAM', 1);
+        } else if (this.roomRowsLeft === 3) {
+          row[CENTER_COL - 2] = makeCell('SOLID', 1, cG);
+          row[CENTER_COL - 1] = makeCell('SOLID', 1, cH);
+          row[CENTER_COL] = makeCell('SOLID', 1, cG);
+          row[CENTER_COL + 1] = makeCell('SOLID', 1, cG);
+          row[CENTER_COL + 2] = makeCell('SOLID', 1, cG);
+        } else if (this.roomRowsLeft === 1) {
+          row[CENTER_COL] = makeCell('RESONANCE_VEIN', 1);
+          row[CENTER_COL - 2] = makeCell('GEODE', 1);
+          row[CENTER_COL + 2] = makeCell('GEODE', 1);
         }
       }
 
@@ -2003,22 +2984,22 @@ export class EstratoSimulation {
         }
       }
 
-      // Safety invariant B: guarantee at least 3 drillable/passable columns per row
+      // Safety invariant B: guarantee at least 2 freely passable/drillable cols & path never blocked by unbreakable stone
       let passableCount = 0;
       for (let c = 0; c < GRID_COLS; c++) {
-        if (row[c].kind !== 'RIVET' && row[c].kind !== 'MONOLITH') passableCount++;
+        if (row[c].kind !== 'RIVET' && row[c].kind !== 'MONOLITH' && row[c].kind !== 'BEDROCK') passableCount++;
       }
-      if (passableCount < 3) {
-        row[3] = makeCell('SOLID', 1, 0);
-        row[4] = makeCell('SOLID', 1, 1 % colorCount);
-        row[5] = makeCell('SOLID', 1, 2 % colorCount);
+      if (passableCount < 2) {
+        const fc = Math.max(1, Math.min(GRID_COLS - 2, this.forcedPathCol));
+        row[fc] = makeCell('SOLID', 1, 0);
+        row[fc + 1] = makeCell('SOLID', 1, 1 % colorCount);
       }
     }
 
     this.grid.set(r, row);
 
-    // Pacing guaranteed Oxygen capsule every 18-22 rows (unless OC_ANAEROBIC)
-    const o2Interval = stratum.id >= 4 ? 17 : 20;
+    // Pacing guaranteed Oxygen capsule every 23-26 rows (sharper adult survival tension)
+    const o2Interval = stratum.id >= 4 ? 23 : 26;
     if (!this.hasOvercharge('OC_ANAEROBIC') && r - this.lastOxygenCapsuleRow >= o2Interval && r > 12) {
       const col = this.rng.int(1, GRID_COLS - 2);
       const cap = makeEmptyCell();
@@ -2026,23 +3007,25 @@ export class EstratoSimulation {
       cap.kind = 'OXYGEN';
       cap.hp = 1;
       row[col] = cap;
-      // Ensure cell above capsule isn't a rivet
       const above = this.getCell(r - 1, col);
-      if (above.kind === 'RIVET') {
+      if (above.kind === 'RIVET' || above.kind === 'BEDROCK') {
         above.kind = 'SOLID';
         above.color = this.rng.int(0, colorCount - 1);
+        above.hp = 1;
       }
       this.lastOxygenCapsuleRow = r;
     }
 
     // Guaranteed once-per-stratum Ancient Artifact Pod (prioritizes undiscovered artifacts!)
+    const stratumSpanEnd = Math.min(stratum.depthEnd, 5000);
     if (
       this.config.mode !== 'DUEL' &&
       !this.spawnedArtifactStrata.has(stratum.id) &&
       r >= stratum.depthStart + 65 &&
-      r < stratum.depthStart + 420 &&
+      r < stratumSpanEnd - 40 &&
+      !(this.config.mode === 'CAMPAIGN' && (CAMPAIGN_BREACH_ROWS as readonly number[]).includes(r)) &&
       r % 250 !== 0 &&
-      (r >= stratum.depthStart + 210 || this.rng.next() < 0.045)
+      (r >= stratum.depthStart + 180 || this.rng.next() < 0.045)
     ) {
       const stratumArts = ARTIFACTS.filter((a) => a.stratumId === stratum.id);
       const ownedSet = new Set([...(this.config.archive.discoveredArtifacts || []), ...this.discoveredArtifacts]);
@@ -2074,7 +3057,7 @@ export class EstratoSimulation {
       pk.state = 'SOLID';
       pk.kind = 'PHASE_KEY';
       pk.hp = 99;
-      row[3] = pk;
+      row[CENTER_COL - 1] = pk;
     }
 
     // Ghost Echo from previous run death
@@ -2087,7 +3070,7 @@ export class EstratoSimulation {
       echo.kind = 'GHOST_ECHO';
       echo.hp = 99;
       echo.echoModuleId = this.config.archive.lastDeathEcho.moduleId;
-      row[4] = echo;
+      row[CENTER_COL] = echo;
     }
 
     // Resonance Monolith (rare in Strata II-IV)
@@ -2101,7 +3084,7 @@ export class EstratoSimulation {
       row[mCol] = mono;
     }
 
-    // Salvage Extraction Tube if infra unlocked
+      // Salvage Extraction Tube if infra unlocked
     if (
       this.config.archive.infra.salvageCapsule > 0 &&
       r > 120 &&
@@ -2112,6 +3095,30 @@ export class EstratoSimulation {
       tube.kind = 'EXTRACTION_TUBE';
       tube.hp = 1;
       row[this.rng.int(1, GRID_COLS - 2)] = tube;
+    }
+
+    // Seed natural real-pixel fluid reservoirs in deep grottos, fissures & caverns
+    if (r > 22 && this.config.mode !== 'DUEL') {
+      const rowArchNow = this.rowMeta.get(r)?.archetype || 'STANDARD';
+      if (rowArchNow === 'ABYSSAL_GROTTO' || rowArchNow === 'OPEN_CAVERN' || rowArchNow === 'TECTONIC_FISSURE') {
+        for (let cc = 1; cc < GRID_COLS - 1; cc++) {
+          if (row[cc].state === 'EMPTY' && this.rng.next() < 0.22) {
+            const fluidKind =
+              stratum.id >= 4 && this.rng.next() < 0.45
+                ? F_LAVA
+                : stratum.id === 2 && this.rng.next() < 0.45
+                  ? F_CRYO
+                  : stratum.id >= 3 && this.rng.next() < 0.35
+                    ? F_ACID
+                    : F_WATER;
+            this.fluids.seedPool(r, cc, fluidKind, 4, 3, 0.78);
+          }
+        }
+      }
+      // Intelligent Enemy Ecosystem spawning (skip tutorial & surface < 35m)
+      this.enemies.spawnEnemiesForRow(r, rowArchNow, stratum.id, this.rng, (gr, gc) =>
+        gr === r ? row[gc] || makeEmptyCell() : this.getCell(gr, gc)
+      );
     }
   }
 
@@ -2179,13 +3186,14 @@ export class EstratoSimulation {
   public beginTickAndCheckInputs(input: InputState): boolean {
     if (this.finished) return false;
 
-    // Pause simulation during interactive Campaign Story Transmissions
-    if (this.pendingStory) {
+    // Pause simulation during interactive Campaign Story Transmissions, Elevator Prompts, or In-Run Cinematics
+    if (this.pendingStory || this.pendingElevator || this.pendingCinematic) {
       this.updateFX();
       return false;
     }
 
     this.frameCount++;
+    if (this.activityPulseFrames > 0) this.activityPulseFrames--;
 
     if (this.frameCount === 1 && this.config.mode === 'CAMPAIGN' && (this.config.startDepth || 0) === 0) {
       this.tryTriggerStoryByEvent('PROLOGUE');
@@ -2205,11 +3213,33 @@ export class EstratoSimulation {
     if (input.gadget2Pressed) this.useBeltGadget(1);
     if (input.gadget3Pressed) this.useBeltGadget(2);
 
-    // Hitstop & camera juice decay (preserves input buffer!)
+    // Hitstop & cinematography decay (preserves input buffer!)
     if (this.whiteFlashFrames > 0) this.whiteFlashFrames--;
     if (this.chromaFlashFrames > 0) this.chromaFlashFrames--;
     if (this.metronomeOnBeatFlash > 0) this.metronomeOnBeatFlash--;
     if (this.fallShockFlashFrames > 0) this.fallShockFlashFrames--;
+    if (this.hurtFlashTimer > 0) this.hurtFlashTimer--;
+    if (this.landSquashTimer > 0) this.landSquashTimer--;
+    if (this.tetherCooldown > 0) this.tetherCooldown--;
+    if (this.activeTetherBeam) {
+      this.activeTetherBeam.life--;
+      if (this.activeTetherBeam.life <= 0) this.activeTetherBeam = null;
+    }
+    if (this.cinematicCallout) {
+      this.cinematicCallout.timer--;
+      if (this.cinematicCallout.timer <= 0) this.cinematicCallout = null;
+    }
+    if (this.cinematicBarsTimer > 0) {
+      this.cinematicBarsTimer--;
+      this.cinematicBarRatio = Math.min(1, this.cinematicBarRatio + 0.14);
+    } else {
+      this.cinematicBarRatio = Math.max(0, this.cinematicBarRatio - 0.1);
+    }
+    this.timeScale += (1.0 - this.timeScale) * 0.14;
+    if (Math.abs(1.0 - this.timeScale) < 0.015) this.timeScale = 1.0;
+    this.chromaticAberration *= 0.85;
+    if (this.chromaticAberration < 0.02) this.chromaticAberration = 0;
+
     if (this.shakeTimer > 0) {
       this.shakeTimer--;
       if (this.shakeTimer === 0) {
@@ -2225,7 +3255,10 @@ export class EstratoSimulation {
     if (Math.abs(this.camKickX) < 0.05) this.camKickX = 0;
     if (Math.abs(this.camKickY) < 0.05) this.camKickY = 0;
 
-    if (input.drillPressed) {
+    if (input.tetherPressed) {
+      this.bufferedAction = 'TETHER';
+      this.bufferTimer = INPUT_BUFFER_FRAMES;
+    } else if (input.drillPressed) {
       this.bufferedAction = 'DRILL';
       this.bufferTimer = INPUT_BUFFER_FRAMES;
     } else if (input.swapLeftPressed) {
@@ -2245,18 +3278,18 @@ export class EstratoSimulation {
       return false;
     }
 
-    // Dynamic Difficulty Adjustment (DDA) automatically scales with depth
-    const depthProgress = Math.min(2.2, this.depthMeters / 1200);
-    const descentSpeedMult = Number((1 + depthProgress * 0.48).toFixed(3));
+    // Dynamic Difficulty Adjustment (DDA) automatically scales up to 5,000m
+    const depthProgress = Math.min(3.2, this.depthMeters / 1500);
+    const descentSpeedMult = Number((1 + depthProgress * 0.42).toFixed(3));
     const blockDensityBoost = Number(
-      Math.min(0.24, (this.depthMeters / 2400) * 0.19 + (this.depthMeters > 2500 ? 0.04 : 0)).toFixed(3)
+      Math.min(0.32, (this.depthMeters / 4200) * 0.28 + (this.depthMeters > 3200 ? 0.04 : 0)).toFixed(3)
     );
     this.setDynamicDifficulty(descentSpeedMult, blockDensityBoost);
     const ddaTier = Math.floor(this.depthMeters / 350);
     if (ddaTier > this.ddaLastTierNotified && this.depthMeters > 50) {
       this.ddaLastTierNotified = ddaTier;
       this.fx.addFloatingText(
-        4.5,
+        CENTER_COL + 0.5,
         Math.max(2, this.py - 2.2),
         `PRESIÓN ×${descentSpeedMult.toFixed(2)}`,
         `DENSIDAD +${Math.round(blockDensityBoost * 100)}%`,
@@ -2306,6 +3339,7 @@ export class EstratoSimulation {
       this.actionPoseTimer--;
       if (this.actionPoseTimer <= 0) this.actionPose = null;
     }
+    if (this.turnFeedbackTimer > 0) this.turnFeedbackTimer--;
     if (this.dashCooldown > 0) this.dashCooldown--;
     if (this.overdriveTimer > 0) {
       this.overdriveTimer--;
@@ -2327,7 +3361,10 @@ export class EstratoSimulation {
     }
     if (this.invulnTimer > 0) this.invulnTimer--;
     if (this.oxygenFreezeTimer > 0) this.oxygenFreezeTimer--;
-    if (this.tacticalCooldown > 0) this.tacticalCooldown--;
+    // Activity-gated Tactical cooldown: full tick rate while moving/drilling/swapping, ~1/7 speed while idle
+    if (this.tacticalCooldown > 0 && (this.activityPulseFrames > 0 || this.frameCount % 7 === 0)) {
+      this.tacticalCooldown--;
+    }
     if (this.overheadGuardTimer > 0) this.overheadGuardTimer--;
     if (this.overheadCounterCooldown > 0) this.overheadCounterCooldown--;
     if (this.overheadHeatDecayTimer > 0) {
@@ -2375,9 +3412,48 @@ export class EstratoSimulation {
       soundEngine.playSwap();
     }
 
-    // Handle Coyote Crush Window (9 frames)
+    // Handle Coyote Crush Window (strict falling physical overlap only; zero invisible block deaths!)
     if (this.coyoteCrushTimer > 0) {
       this.coyoteCrushTimer--;
+
+      const pColCurrent = Math.round(this.px);
+      const pRowCurrent = Math.floor(this.py - 0.45);
+      const playerTop = this.py - 0.86;
+      const playerBottom = this.py - 0.08;
+
+      // Check if player has moved horizontally out of the falling block's lane
+      if (this.coyoteCrushCellPos && (pColCurrent !== this.coyoteCrushCellPos.c || Math.abs(this.px - this.coyoteCrushCellPos.c) >= 0.38)) {
+        const wasLastSecondClutch = this.coyoteCrushTimer <= 4;
+        this.coyoteCrushTimer = 0;
+        this.coyoteCrushCellPos = null;
+        this.addStyle('DODGE_PARRY', wasLastSecondClutch ? 65 : 35);
+        if (wasLastSecondClutch) {
+          this.triggerCinematicMoment('ROCE LETAL', 'ESQUIVA EN EL ÚLTIMO FOTOGRAMA', '#38BDF8', 0.48, 0.05, 2, 0);
+        } else {
+          this.addFloatingText(this.px + 0.5, this.py - 1.2, '¡ESQUIVADO!', undefined, '#38BDF8');
+        }
+        soundEngine.playDash();
+      } else if (this.coyoteCrushCellPos) {
+        const { r: cr, c: cc } = this.coyoteCrushCellPos;
+        const trackedCell = this.getCell(cr, cc);
+        const blockTop = cr + (trackedCell.fallOffset ?? 0);
+        const blockBottom = blockTop + 1;
+
+        // Escape downward/upward or if the falling block landed, broke, ignited, or vanished
+        if (
+          cr < pRowCurrent - 1 ||
+          playerTop > blockBottom + 0.15 ||
+          playerBottom < blockTop - 0.1 ||
+          !this.isLethalFallingBlock(trackedCell)
+        ) {
+          this.coyoteCrushTimer = 0;
+          this.coyoteCrushCellPos = null;
+          trackedCell.crushWarnFrames = 0;
+        } else {
+          trackedCell.crushWarnFrames = this.coyoteCrushTimer;
+        }
+      }
+
       // Check if player executes Parry (Up + Swap)
       if (
         (this.bufferedAction === 'SWAP_L' || this.bufferedAction === 'SWAP_R') &&
@@ -2401,10 +3477,16 @@ export class EstratoSimulation {
         return false;
       }
       if (this.coyoteCrushTimer === 0 && this.coyoteCrushCellPos) {
-        // Confirm lethal crush!
+        const { r: cr, c: cc } = this.coyoteCrushCellPos;
         this.coyoteCrushCellPos = null;
-        this.handlePlayerCrushed();
-        if (this.finished) return false;
+        const trackedCell = this.getCell(cr, cc);
+        trackedCell.crushWarnFrames = 0;
+
+        // STRICT INVARIANT: Only crush if that exact tracked falling block physically overlaps player hitbox!
+        if (this.isBlockPhysicallyContactingPlayer(cr, cc, trackedCell)) {
+          this.handlePlayerCrushed();
+          if (this.finished) return false;
+        }
       }
     }
 
@@ -2429,14 +3511,56 @@ export class EstratoSimulation {
     this.updateGuardian();
     this.updateEnvironmentalHazards();
 
-    // Update Secret Stratum VI/VII Living Ceiling
+    // Update Secret Stratum VI Living Ceiling (active 3200m..3850m)
+    if (this.inStratum6 && this.depthMeters >= 3850) {
+      this.inStratum6 = false;
+    }
     if (this.inStratum6) {
-      const ceilSpeed = this.depthMeters >= 3000 ? 1.15 : 1.65;
+      const ceilSpeed = this.depthMeters >= 3500 ? 1.35 : 1.75;
       this.stratum6CeilingRow += ceilSpeed * DT;
       if (this.stratum6CeilingRow >= this.py - 0.5) {
         this.triggerDeath('SINGULARIDAD');
         return;
       }
+    }
+
+    // Proximity radar hint for visible & hidden Elevator Checkpoints
+    if (this.config.mode === 'CAMPAIGN') {
+      let closestSt: (typeof ELEVATOR_STATIONS)[number] | null = null;
+      let bestScore = 9999;
+      for (const st of ELEVATOR_STATIONS) {
+        const diff = Math.abs(st.depth - this.depthMeters);
+        if (diff <= 28) {
+          const score = st.depth >= this.depthMeters - 6 ? diff : diff + 12;
+          if (score < bestScore) {
+            bestScore = score;
+            closestSt = st;
+          }
+        }
+      }
+      if (closestSt) {
+        const built =
+          this.builtElevatorsInRun.includes(closestSt.depth) ||
+          (this.config.archive.unlockedElevators || []).includes(closestSt.depth);
+        this.nearbyElevatorHint = {
+          stationId: closestSt.id,
+          depth: closestSt.depth,
+          name: closestSt.name,
+          side: closestSt.side,
+          hidden: closestSt.hidden,
+          built,
+          distanceMeters: closestSt.depth - this.depthMeters,
+        };
+        if (closestSt.hidden && !built && Math.abs(closestSt.depth - this.depthMeters) <= 14 && !this.notifiedHiddenElevators.has(closestSt.depth)) {
+          this.notifiedHiddenElevators.add(closestSt.depth);
+          const sideLabel = closestSt.side === 'LEFT' ? 'OESTE' : closestSt.side === 'RIGHT' ? 'ESTE' : 'CENTRAL';
+          this.addFloatingText(4.5, Math.max(2, this.py - 1.8), 'SEÑAL OCULTA DETECTADA', `MURO ${sideLabel} · ${closestSt.depth}m`, '#FACC15', 1.15);
+        }
+      } else {
+        this.nearbyElevatorHint = null;
+      }
+    } else {
+      this.nearbyElevatorHint = null;
     }
 
     // Update Oxygen
@@ -2464,6 +3588,8 @@ export class EstratoSimulation {
     this.camLookAheadY += (lookTarget - this.camLookAheadY) * 0.1;
     const targetCam = this.py + this.camLookAheadY;
     this.cameraRow += (targetCam - this.cameraRow) * 0.22;
+    const targetCamCol = Math.max(4.5, Math.min(GRID_COLS - 4.5, this.px + 0.5));
+    this.cameraCol += (targetCamCol - this.cameraCol) * 0.18;
 
     const contextZoom = this.activeGuardian
       ? 0.925
@@ -2530,7 +3656,211 @@ export class EstratoSimulation {
     this.overheadDangerCol = dangerCol;
     this.overheadDangerDist = minFallingDist;
 
+    // Step real-pixel FluidWorld & Intelligent Enemy Ecosystem
+    this.stepFluidsAndEnemies();
+
     this.updateFX();
+  }
+
+  private stepFluidsAndEnemies(): void {
+    const phasesIgniting = this.getChassisDef().phasesThroughIgniting;
+    const fEvents = this.fluids.step({
+      cameraRow: this.cameraRow,
+      minPrunedRow: this.minPrunedRow,
+      maxGeneratedRow: this.maxGeneratedRow,
+      getCell: (r, c) => this.getCell(r, c),
+      phasesThroughIgniting: phasesIgniting,
+    });
+
+    // Apply fluid reactions on terrain
+    for (const q of fEvents.quenchToSlagTiles) {
+      const target = this.getCell(q.r, q.c);
+      if (target.state === 'EMPTY') {
+        const cell = makeEmptyCell();
+        cell.state = 'SOLID';
+        cell.kind = q.kind;
+        cell.hp = q.kind === 'SLAG' ? 3 : 1;
+        cell.maxHp = cell.hp;
+        cell.color = q.kind === 'CRYSTAL' ? 0 : -1;
+        this.setCell(q.r, q.c, cell);
+        this.spawnParticles(q.c + 0.5, q.r + 0.5, '#E2E8F0', 6);
+        if (this.hasRelic('REL_THERMAL_SIPHON')) {
+          this.oxygen = Math.min(this.maxOxygen, this.oxygen + 6);
+          this.addOverdrive(12);
+          this.addFloatingText(q.c + 0.5, q.r, '+6% O₂ · +12% OVR', 'SIFÓN TERMOQUÍMICO', '#F59E0B');
+        }
+      }
+    }
+    for (const corr of fEvents.corrodeTiles) {
+      const tc = this.getCell(corr.r, corr.c);
+      if (tc.state === 'SOLID' && tc.kind !== 'RIVET' && tc.kind !== 'BEDROCK' && tc.kind !== 'MONOLITH' && tc.kind !== 'ELEVATOR_GATE') {
+        tc.hp = (tc.hp || 1) - 1;
+        tc.hitFlash = 4;
+        this.fx.spawnCellularBurst(corr.c + 0.5, corr.r + 0.2, 'ACID', '#4ADE80', 4, 0.08);
+        if (tc.hp <= 0) {
+          const oldK = tc.kind || 'SOLID';
+          this.setCell(corr.r, corr.c, makeEmptyCell());
+          this.acidMelts++;
+          this.emitDestruction(corr.r, corr.c, '#4ADE80', 30, oldK);
+        }
+      }
+    }
+    for (const mig of fEvents.miasmaIgnitions) {
+      if (mig.r >= this.minPrunedRow) {
+        this.triggerBlastArea(mig.r, mig.c, 1, false, -1);
+        this.fx.spawnCellularBurst(mig.c + 0.5, mig.r + 0.5, 'EMBER', '#FB923C', 8, 0.12);
+      }
+    }
+    for (const puff of fEvents.steamPuffs) {
+      this.fx.spawnCellularBurst(puff.x, puff.y, 'STEAM', puff.color, 3, 0.06);
+    }
+
+    // Player fluid contact effects
+    const pf = this.fluids.sampleAtWorld(this.px, this.py);
+    const fluidSealTier = this.getRigUpgrades().fluidSealTier || 0;
+    const fluidDmgMult =
+      Math.max(0.4, 1 - fluidSealTier * 0.12) * (this.hasRelic('REL_HYDRO_MEMBRANE') ? 0.5 : 1);
+    if (pf.count >= 2 && this.invulnTimer <= 0 && !this.finished) {
+      if (pf.kind === F_WATER && this.frameCount % 16 === 0 && Math.abs(this.vy) > 3) {
+        this.fluids.emitSplash(this.px + 0.5, this.py, F_WATER, 4);
+      } else if (pf.kind === F_CRYO && this.frameCount % 40 === 0) {
+        this.oxygenFreezeTimer = Math.max(this.oxygenFreezeTimer, fluidSealTier >= 3 ? 42 : 30);
+      } else if (pf.kind === F_ACID && this.frameCount % 22 === 0 && !this.hasRelic('REL_ACID_PLATING')) {
+        const dmg = Math.max(0.5, +(2 * fluidDmgMult).toFixed(1));
+        this.oxygen = Math.max(0, this.oxygen - dmg);
+        this.hurtFlashTimer = 6;
+        this.addFloatingText(this.px + 0.5, this.py - 1.1, `ÁCIDO -${dmg}% O₂`, undefined, '#4ADE80');
+      } else if (pf.kind === F_LAVA && this.frameCount % 16 === 0) {
+        const dmg = Math.max(1, +(4 * fluidDmgMult).toFixed(1));
+        this.oxygen = Math.max(0, this.oxygen - dmg);
+        this.hurtFlashTimer = 8;
+        this.triggerShake(3.5, 5);
+        this.addFloatingText(this.px + 0.5, this.py - 1.1, `MAGMA -${dmg}% O₂`, undefined, '#FB7185');
+      } else if (pf.kind === F_MIASMA && this.frameCount % 28 === 0) {
+        const dmg = Math.max(0.5, +(2 * fluidDmgMult).toFixed(1));
+        this.oxygen = Math.max(0, this.oxygen - dmg);
+      }
+      if (this.oxygen <= 0 && !this.inLastBreath) {
+        this.inLastBreath = true;
+        this.lastBreathTimer = Math.max(this.lastBreathTimer, LAST_BREATH_FRAMES);
+      }
+    }
+
+    // Intelligent Enemy Ecosystem step + falling rock crush check
+    const combatTier = this.getRigUpgrades().combatTier || 0;
+    const enemyIsoMult = (1 + combatTier * 0.1) * (this.hasRelic('REL_XENO_HUNTER') ? 1.5 : 1);
+    const handleEnemyKill = (ent: EnemyEntity, method: 'CRUSH' | 'CHAIN' | 'DRILL' | 'PARRY' | 'FLUID' | 'TETHER') => {
+      const spec = ENEMY_SPECS[ent.species];
+      const rewardIso = Math.round(spec.isoReward * enemyIsoMult);
+      this.addIsotopes(rewardIso);
+      this.addMaterial(spec.matDrop, 1);
+      this.addOverdrive(method === 'CRUSH' || method === 'PARRY' ? 14 : 9);
+      if (this.hasRelic('REL_APEX_ADRENALINE') && (method === 'CRUSH' || method === 'PARRY')) {
+        this.dashCooldown = 0;
+        this.addOverdrive(15);
+      }
+      this.addStyle(method === 'CRUSH' ? 'TACTICAL_CRUSH' : 'ENEMY_KILL', method === 'CRUSH' ? 85 : 55);
+      this.spawnParticles(ent.x, ent.y - 0.5, spec.accentColor, 14);
+      this.fx.spawnLight(ent.x, ent.y - 0.5, 2.8, spec.accentColor, 14, 0.45);
+      if (ent.species === 'SPORE_STALKER') {
+        this.fluids.emitSplash(ent.x - 0.5, ent.y - 0.5, F_MIASMA, 14);
+      }
+      if (method === 'CRUSH') {
+        this.triggerCinematicMoment(
+          'APLASTAMIENTO TÁCTICO',
+          `${spec.name.toUpperCase()} ELIMINADO (+${rewardIso} ISO)`,
+          '#FACC15',
+          0.44,
+          0.06,
+          3,
+          0
+        );
+      } else if (ent.iqTier >= 3) {
+        this.triggerCinematicMoment(
+          'AMENAZA NEUTRALIZADA',
+          `${spec.name.toUpperCase()} · ${spec.iqLabel}`,
+          spec.accentColor,
+          0.55,
+          0.05,
+          2,
+          0
+        );
+      } else {
+        this.addFloatingText(ent.x, ent.y - 1.1, `${spec.name.toUpperCase()}!`, `+${rewardIso} ISO`, spec.accentColor);
+      }
+      soundEngine.playDetonate(method === 'CRUSH' ? 3 : 2, Math.floor(ent.x));
+    };
+
+    const crushCtx = {
+      getCell: (r: number, c: number) => this.getCell(r, c),
+      onEnemyKilled: handleEnemyKill,
+      onText: (x: number, y: number, title: string, sub?: string, color?: string) =>
+        this.addFloatingText(x, y, title, sub, color || '#FACC15'),
+    };
+    this.enemies.checkFallingBlockCrushes(crushCtx);
+
+    if (this.config.mode !== 'DUEL' && this.tutorialStep === 0 && !this.finished) {
+      this.enemies.step({
+        px: this.px,
+        py: this.py,
+        pvx: this.vx,
+        pvy: this.vy,
+        pFacing: this.facing,
+        pAimDir: this.aimDir,
+        playerInvuln: this.invulnTimer > 0,
+        overdriveActive: this.overdriveTimer > 0,
+        depthMeters: this.depthMeters,
+        minPrunedRow: this.minPrunedRow,
+        maxGeneratedRow: this.maxGeneratedRow,
+        cameraRow: this.cameraRow,
+        getCell: (r, c) => this.getCell(r, c),
+        fluids: this.fluids,
+        onDrillBlock: (r, c) => {
+          const blk = this.getCell(r, c);
+          if (blk.state !== 'EMPTY' && blk.kind !== 'RIVET' && blk.kind !== 'BEDROCK' && blk.kind !== 'MONOLITH') {
+            blk.state = 'WOBBLE';
+            blk.wobbleMax = Math.max(12, Math.round(this.getCurrentWobbleFrames(r) * 0.45));
+            blk.wobbleTimer = Math.floor(blk.wobbleMax * 0.35);
+          }
+        },
+        onWobbleBlock: (r, c) => {
+          const blk = this.getCell(r, c);
+          if (blk.state === 'SOLID' && blk.kind !== 'RIVET' && blk.kind !== 'BEDROCK') {
+            blk.state = 'WOBBLE';
+            blk.wobbleMax = this.getCurrentWobbleFrames(r);
+            blk.wobbleTimer = Math.floor(blk.wobbleMax * 0.55);
+          }
+        },
+        onHitPlayer: (o2Dmg, srcName, knockDir) => {
+          if (this.invulnTimer > 0 || this.finished) return;
+          if (this.kineticShields > 0) {
+            this.kineticShields--;
+            this.invulnTimer = 42;
+            this.setActionPose('HURT_FLINCH', 10);
+            this.addFloatingText(this.px + 0.5, this.py - 1.2, 'ESCUDO VS HOSTIL', srcName, '#38BDF8');
+            soundEngine.playParry();
+            return;
+          }
+          const dmg = Math.max(3, Math.round(o2Dmg * (1 - Math.min(0.4, (this.getRigUpgrades().armorTier || 0) * 0.08))));
+          this.oxygen = Math.max(0, this.oxygen - dmg);
+          this.invulnTimer = 42;
+          this.hurtFlashTimer = 14;
+          this.setActionPose('HURT_FLINCH', 14);
+          this.chromaticAberration = 0.85;
+          this.triggerShake(4.8, 7);
+          this.camKickX = knockDir * 3;
+          soundEngine.playFallImpact(0.7, Math.round(this.px));
+          this.addFloatingText(this.px + 0.5, this.py - 1.2, `${srcName} -${dmg}% O₂`, undefined, '#F43F5E');
+          if (this.oxygen <= 0 && !this.inLastBreath) {
+            this.inLastBreath = true;
+            this.lastBreathTimer = Math.max(this.lastBreathTimer, LAST_BREATH_FRAMES);
+          }
+        },
+        onEnemyKilled: handleEnemyKill,
+        onEmitFluid: (gx, gy, kind, count) => this.fluids.emitSplash(gx, gy, kind, count),
+        onText: (x, y, title, sub, color) => this.addFloatingText(x, y, title, sub, color || '#FACC15'),
+      });
+    }
   }
 
   private updateEnvironmentalHazards(): void {
@@ -2550,11 +3880,23 @@ export class EstratoSimulation {
             const pRow = Math.floor(this.py);
             for (const c of hz.targetCols) {
               const cell = this.getCell(pRow - 4, c);
-              if (cell.state === 'SOLID' && cell.kind !== 'RIVET') {
+              if (cell.state === 'SOLID' && cell.kind !== 'RIVET' && cell.kind !== 'BEDROCK') {
                 cell.state = 'WOBBLE';
                 cell.wobbleMax = this.getCurrentWobbleFrames(pRow - 4);
                 cell.wobbleTimer = Math.floor(cell.wobbleMax * 0.5);
               }
+            }
+          } else if (hz.type === 'COMPACTION_WAVE') {
+            this.triggerShake(5.5, 16);
+            const pRow = Math.floor(this.py);
+            for (const c of hz.targetCols) {
+              const cell = this.getCell(pRow - 3, c);
+              if (cell.state === 'SOLID' && cell.kind !== 'RIVET' && cell.kind !== 'BEDROCK') {
+                cell.state = 'WOBBLE';
+                cell.wobbleMax = Math.max(12, Math.round(this.getCurrentWobbleFrames(pRow - 3) * 0.65));
+                cell.wobbleTimer = Math.floor(cell.wobbleMax * 0.6);
+              }
+              this.fx.spawnCellularBurst(c + 0.5, pRow - 1.5, 'ROCK_DUST', '#94A3B8', 8, 0.1);
             }
           } else if (hz.type === 'PHASE_STORM') {
             this.shiftPhaseBlocks();
@@ -2577,12 +3919,19 @@ export class EstratoSimulation {
               }
             }
           }
+        } else if (hz.type === 'COMPACTION_WAVE') {
+          this.pressureActiveTimer = Math.max(this.pressureActiveTimer, 4);
+          if (hz.activeTimer % 18 === 0) {
+            for (const col of hz.targetCols) {
+              this.fx.spawnCellularBurst(col + 0.5, this.py - 2.2, 'ROCK_DUST', '#E11D48', 5, 0.08);
+            }
+          }
         } else if (hz.type === 'VOID_RIFT' && hz.activeTimer % 60 === 0) {
           this.shiftPhaseBlocks();
         }
         if (hz.activeTimer <= 0) {
           this.activeHazard = null;
-          this.hazardCooldown = 480 + this.rng.int(0, 240);
+          this.hazardCooldown = 440 + this.rng.int(0, 220);
         }
       }
       return;
@@ -2592,7 +3941,11 @@ export class EstratoSimulation {
     if (this.hazardCooldown <= 0 && this.depthMeters >= 60) {
       const cols: number[] = [];
       const pickC = () => this.rng.int(0, GRID_COLS - 1);
-      if (stratum.id === 1) {
+      const pCol = Math.max(1, Math.min(GRID_COLS - 2, Math.round(this.px)));
+      if (stratum.id >= 2 && this.rng.next() < 0.34) {
+        cols.push(Math.max(0, pCol - 2), pCol, Math.min(GRID_COLS - 1, pCol + 2));
+        this.activeHazard = { type: 'COMPACTION_WAVE', label: 'ONDA DE COMPACTACIÓN', color: '#E11D48', warningTimer: 90, activeTimer: 115, targetCols: cols };
+      } else if (stratum.id === 1) {
         cols.push(pickC(), pickC());
         this.activeHazard = { type: 'SEISMIC_TREMOR', label: 'TEMBLOR SÍSMICO', color: '#F59E0B', warningTimer: 90, activeTimer: 90, targetCols: cols };
       } else if (stratum.id === 2) {
@@ -2928,7 +4281,11 @@ export class EstratoSimulation {
               }
             }
 
-            // High-Altitude Fall Shock Damage (>= 5 blocks continuous freefall!)
+    // High-Altitude Fall Shock Damage (>= 5 blocks continuous freefall!)
+            if (fallHeight >= 2) {
+              this.landSquashTimer = 7;
+              this.setActionPose('LAND_SQUASH', 7);
+            }
             const fallProtected =
               this.overdriveTimer > 0 ||
               landedCell.kind === 'POROUS_SPONGE' ||
@@ -3134,20 +4491,56 @@ export class EstratoSimulation {
 
     // Collect Oxygen Capsule or Extraction Tube on overlap
     const overlapCell = this.getCell(curRow, curCol);
-    if (overlapCell.kind === 'OXYGEN' && overlapCell.state !== 'EMPTY') {
-      this.collectOxygenCapsule(curRow, curCol);
-    } else if (overlapCell.kind === 'EXTRACTION_TUBE' && overlapCell.state !== 'EMPTY') {
-      this.setCell(curRow, curCol, makeEmptyCell());
-      this.isotopesBanked += this.isotopes;
-      this.isotopes = 0;
-      this.addFloatingText(curCol + 0.5, curRow, 'ISÓTOPOS ASEGURADOS 100%', undefined, '#A3E635');
-      soundEngine.playSeismicSeal();
+    if (overlapCell.state !== 'EMPTY' && overlapCell.state !== 'DETONATING') {
+      if (overlapCell.kind === 'OXYGEN') {
+        this.collectOxygenCapsule(curRow, curCol);
+      } else if (overlapCell.kind === 'EXTRACTION_TUBE') {
+        this.setCell(curRow, curCol, makeEmptyCell());
+        this.isotopesBanked += this.isotopes;
+        this.isotopes = 0;
+        this.addFloatingText(curCol + 0.5, curRow, 'ISÓTOPOS ASEGURADOS 100%', undefined, '#A3E635');
+        soundEngine.playSeismicSeal();
+      }
     }
 
-    // 4. Execute Buffered Action (Drill / Swap) before grid movement
+    // Auto-discover & prompt adjacent Elevator Gate when standing beside or atop it
+    if (this.config.mode === 'CAMPAIGN' && !this.pendingElevator && !this.pendingStory && !this.pendingCinematic) {
+      for (const [er, ec] of [
+        [curRow, curCol - 1],
+        [curRow, curCol + 1],
+        [curRow + 1, curCol],
+        [curRow - 1, curCol],
+      ]) {
+        if (ec < 0 || ec >= GRID_COLS || er < 0) continue;
+        const adjGate = this.getCell(er, ec);
+        if (adjGate.kind === 'ELEVATOR_GATE') {
+          if (adjGate.elevatorHidden) {
+            adjGate.elevatorHidden = false;
+            this.addFloatingText(ec + 0.5, er - 0.5, '¡COMPUERTA DE ASCENSOR HALLADA!', undefined, '#38BDF8', 1.15);
+          }
+          const eDepth = adjGate.elevatorDepth || er;
+          const isBuilt =
+            this.builtElevatorsInRun.includes(eDepth) ||
+            (this.config.archive.unlockedElevators || []).includes(eDepth);
+          if (!isBuilt && !this.autoPromptedElevators.has(eDepth)) {
+            this.autoPromptedElevators.add(eDepth);
+            this.tryInteractElevatorGate(er, ec);
+            break;
+          }
+        }
+      }
+    }
+
+    // 4. Execute Buffered Action (Drill / Swap / Tether) before grid movement
     if (this.bufferedAction && this.bufferTimer > 0) {
       let consumed = false;
-      if (this.bufferedAction === 'DRILL') {
+      if (this.bufferedAction === 'TETHER') {
+        consumed = this.triggerDirectionalTether();
+        if (consumed) {
+          this.lateralHoldFrames = 0;
+          this.checkImmediatePlayerFall();
+        }
+      } else if (this.bufferedAction === 'DRILL') {
         consumed = this.tryPlayerDrill(curRow, curCol);
         if (consumed) {
           this.lateralHoldFrames = 0;
@@ -3166,6 +4559,104 @@ export class EstratoSimulation {
       if (consumed) {
         this.bufferedAction = null;
         this.bufferTimer = 0;
+      }
+    }
+
+    // 4b. Wall-Cling & Vertical Piton Climbing (hold UP while touching a side wall!)
+    this.wallClingSide = 0;
+    const isWallSolid = (rCheck: number, cCheck: number): boolean => {
+      if (rCheck < 0) return false;
+      if (cCheck < 0 || cCheck >= GRID_COLS) return true; // shaft wall holds pitons too!
+      const cell = this.getCell(rCheck, cCheck);
+      return cell.state !== 'EMPTY' && cell.state !== 'IGNITING' && cell.state !== 'DETONATING';
+    };
+    const colWallL = isWallSolid(curRow, curCol - 1);
+    const colWallR = isWallSolid(curRow, curCol + 1);
+    const clingingSide: -1 | 0 | 1 =
+      colWallL && (input.left || (input.up && this.facing === -1))
+        ? -1
+        : colWallR && (input.right || (input.up && this.facing === 1))
+          ? 1
+          : input.up && colWallL
+            ? -1
+            : input.up && colWallR
+              ? 1
+              : 0;
+
+    if (!this.isClimbing && !groundedNow && this.playerState === 'falling' && clingingSide !== 0 && this.climbStamina > 6) {
+      // Wall-kick away from wall if pressing opposite direction!
+      if (moveDir !== 0 && moveDir !== clingingSide && isFreshMovePress) {
+        this.isWallClinging = false;
+        this.vy = -8.5;
+        const kickCol = Math.max(0, Math.min(GRID_COLS - 1, curCol + moveDir));
+        if (isColPassable(curRow, kickCol)) {
+          this.targetCol = kickCol;
+          this.gridCol = kickCol;
+          this.facing = moveDir;
+          this.climbStamina = Math.max(0, this.climbStamina - 14);
+          this.fx.spawnCellularBurst(this.px + 0.5, this.py - 0.5, 'SPARK', '#38BDF8', 7, 0.12);
+          soundEngine.playClimb();
+        }
+      } else if (input.up || this.vy > 0) {
+        this.isWallClinging = true;
+        this.wallClingSide = clingingSide;
+        this.facing = clingingSide;
+        this.setActionPose('WALL_CLING', 4);
+        const speedClimb =
+          (4.6 + (this.getRigUpgrades().tetherTier || 0) * 0.45) *
+          moveMult *
+          (this.hasRelic('REL_PITON_CLAWS') ? 1.35 : 1);
+        if (input.up) {
+          this.vy = -speedClimb;
+          this.climbStamina = Math.max(0, this.climbStamina - 1.15);
+          if (this.frameCount % 9 === 0) {
+            this.fx.spawnCellularBurst(this.px + (clingingSide > 0 ? 0.92 : 0.08), this.py - 0.6, 'SPARK', '#FACC15', 3, 0.06);
+            soundEngine.playClimb();
+          }
+          // Auto-vault cleanly onto the ledge if head clears top of side wall!
+          const stepUpRow = Math.max(0, Math.floor(this.py - 1.15));
+          const stepOverCol = curCol + clingingSide;
+          if (
+            stepOverCol >= 0 &&
+            stepOverCol < GRID_COLS &&
+            isColPassable(stepUpRow, curCol) &&
+            isColPassable(stepUpRow, stepOverCol) &&
+            isWallSolid(stepUpRow + 1, stepOverCol)
+          ) {
+            this.isWallClinging = false;
+            this.isClimbing = true;
+            this.targetCol = stepOverCol;
+            this.targetRow = stepUpRow;
+            this.gridCol = stepOverCol;
+            this.gridRow = stepUpRow;
+            this.vy = 0;
+            this.playerState = 'moving';
+          }
+        } else {
+          // Slow controlled slide while holding wall against gravity
+          this.vy = Math.min(this.vy, 2.2);
+          this.climbStamina = Math.max(0, this.climbStamina - 0.35);
+        }
+      }
+    } else if (!this.isClimbing && input.up && !input.left && !input.right && (colWallL || colWallR) && this.climbStamina > 12 && groundedNow && curRow > this.minPrunedRow + 1) {
+      // Initiate vertical wall climb straight up from ground when holding UP beside a wall!
+      const side: -1 | 1 = (this.facing === -1 && colWallL) || !colWallR ? -1 : 1;
+      const headFree = isColPassable(curRow - 1, curCol);
+      if (headFree) {
+        this.isWallClinging = true;
+        this.wallClingSide = side;
+        this.facing = side;
+        this.playerState = 'falling';
+        this.isFallingPlayer = true;
+        this.vy = -(4.8 + (this.getRigUpgrades().tetherTier || 0) * 0.45);
+        this.py -= 0.14;
+        this.climbStamina = Math.max(0, this.climbStamina - 2);
+        soundEngine.playClimb();
+      }
+    } else {
+      this.isWallClinging = false;
+      if (groundedNow) {
+        this.climbStamina = Math.min(this.climbMaxStamina, this.climbStamina + 4.5);
       }
     }
 
@@ -3192,6 +4683,7 @@ export class EstratoSimulation {
               this.gridCol = nextCol;
               this.playerState = 'moving';
               this.lateralHoldFrames = 0;
+              this.activityPulseFrames = 90;
               this.aimDir = 'DOWN';
               soundEngine.playStep();
             }
@@ -3214,6 +4706,7 @@ export class EstratoSimulation {
               this.gridRow = this.targetRow;
               this.playerState = 'moving';
               this.lateralHoldFrames = 0;
+              this.activityPulseFrames = 90;
               this.aimDir = 'DOWN';
               this.squashX = 0.82;
               this.squashY = 1.24;
@@ -3275,6 +4768,16 @@ export class EstratoSimulation {
     this.updateTutorialProgress();
   }
 
+  private hasLiveTutorialO2(): boolean {
+    for (let tr = 6; tr <= 12; tr++) {
+      for (let tc = 0; tc < GRID_COLS; tc++) {
+        const cand = this.getCell(tr, tc);
+        if (cand.state !== 'EMPTY' && cand.kind === 'OXYGEN') return true;
+      }
+    }
+    return false;
+  }
+
   private updateTutorialProgress(): void {
     if (this.tutorialStep === 0) return;
 
@@ -3288,7 +4791,7 @@ export class EstratoSimulation {
       soundEngine.playSeismicSeal();
     } else if (
       this.tutorialStep === 3 &&
-      (this.py >= 10.5 || this.tutorialO2Collected >= 1)
+      (this.py >= 10.5 || this.tutorialO2Collected >= 1 || (!this.hasLiveTutorialO2() && this.py >= 9.0))
     ) {
       this.tutorialStep = 0;
       this.addFloatingText(4.5, this.py - 1.5, 'TUTORIAL COMPLETADO', 'EL POZO ES TUYO', '#FACC15');
@@ -3324,6 +4827,7 @@ export class EstratoSimulation {
 
   private tryPlayerDash(input: InputState, moveDir: -1 | 1 | 0): boolean {
     if (this.dashCooldown > 0 || this.isClimbing) return false;
+    this.activityPulseFrames = 90;
     const phasesIgniting = this.getChassisDef().phasesThroughIgniting;
     const isPassable = (r: number, c: number) =>
       c >= 0 && c < GRID_COLS && r >= 0 && isPassableForPlayer(this.getCell(r, c), phasesIgniting);
@@ -3376,6 +4880,7 @@ export class EstratoSimulation {
         blocker.kind !== 'MONOLITH' &&
         blocker.kind !== 'BREACH_SEAL' &&
         blocker.kind !== 'BIFURCATION_SEAL' &&
+        blocker.kind !== 'ELEVATOR_GATE' &&
         (blocker.kind !== 'SLAG' || this.hasModuleMk2('BAL_JUGGERNAUT'))
       ) {
         this.drillAt(curRow, curCol + dashDir, true, false);
@@ -3444,7 +4949,6 @@ export class EstratoSimulation {
         }
       }
     }
-    soundEngine.playDash();
     this.checkImmediatePlayerFall();
     return true;
   }
@@ -3604,7 +5108,7 @@ export class EstratoSimulation {
     dirX: -1 | 0 | 1,
     dirY: -1 | 0 | 1
   ): boolean {
-    if (this.finished || this.pendingStory || this.swapCooldown > 0) return false;
+    if (this.finished || this.pendingStory || this.pendingElevator || this.pendingCinematic || this.swapCooldown > 0) return false;
     const target = this.getDirectionalSwapTarget(anchorR, anchorC, dirX, dirY);
     if (!target) return false;
 
@@ -3650,13 +5154,16 @@ export class EstratoSimulation {
   }
 
   public triggerForceDetonate(): boolean {
-    if (this.finished || this.pendingStory || this.hasOvercharge('OC_RUNAWAY')) return false;
+    if (this.finished || this.pendingStory || this.pendingElevator || this.pendingCinematic || this.hasOvercharge('OC_RUNAWAY')) return false;
     return this.forceDetonateAll();
   }
 
   public handleCellTap(targetR: number, targetC: number): 'DETONATE' | 'DRILL' | 'NONE' {
-    if (this.finished || this.pendingStory) return 'NONE';
+    if (this.finished || this.pendingStory || this.pendingElevator || this.pendingCinematic) return 'NONE';
     const cell = this.getCell(targetR, targetC);
+    if (cell.kind === 'ELEVATOR_GATE') {
+      return this.tryInteractElevatorGate(targetR, targetC) ? 'DRILL' : 'NONE';
+    }
     if (cell.state === 'IGNITING') {
       return this.triggerForceDetonate() ? 'DETONATE' : 'NONE';
     }
@@ -3664,7 +5171,7 @@ export class EstratoSimulation {
   }
 
   public triggerDownwardDrill(): boolean {
-    if (this.finished || this.pendingStory || this.playerState === 'falling') return false;
+    if (this.finished || this.pendingStory || this.pendingElevator || this.pendingCinematic || this.playerState === 'falling') return false;
     this.aimDir = 'DOWN';
     const pRow = Math.max(0, this.gridRow);
     const pCol = Math.max(0, Math.min(GRID_COLS - 1, this.gridCol));
@@ -3676,7 +5183,8 @@ export class EstratoSimulation {
   }
 
   public triggerStepMove(dir: -1 | 1, allowClimb = true): boolean {
-    if (this.finished || this.pendingStory) return false;
+    if (this.finished || this.pendingStory || this.pendingElevator || this.pendingCinematic) return false;
+    this.activityPulseFrames = 90;
     if (this.isClimbing) {
       if (Math.abs(this.py - (this.targetRow + 1)) <= 0.35 && Math.abs(this.px - this.targetCol) <= 0.35) {
         this.px = this.targetCol;
@@ -3742,8 +5250,26 @@ export class EstratoSimulation {
     return false;
   }
 
+  public turnInPlace(dir: -1 | 1, aim?: AimDir): boolean {
+    if (this.finished || this.pendingStory || this.pendingElevator || this.pendingCinematic) return false;
+    this.facing = dir;
+    this.aimDir = aim ?? (dir < 0 ? 'LEFT' : 'RIGHT');
+    this.lastMoveInputDir = 0;
+    this.dasHoldFrames = 0;
+    this.dasRepeatCounter = 0;
+    this.squashX = 0.86;
+    this.squashY = 1.12;
+    this.turnFeedbackTimer = 16;
+    soundEngine.playUiClick();
+    return true;
+  }
+
+  public flipFacingInPlace(): boolean {
+    return this.turnInPlace(this.facing === 1 ? -1 : 1);
+  }
+
   public triggerDirectionalDash(dir: -1 | 1): boolean {
-    if (this.finished || this.pendingStory || this.isClimbing) return false;
+    if (this.finished || this.pendingStory || this.pendingElevator || this.pendingCinematic || this.isClimbing) return false;
     this.facing = dir;
     const dashed = this.tryPlayerDash(
       {
@@ -3785,9 +5311,54 @@ export class EstratoSimulation {
   }
 
   private tryPlayerDrill(pRow: number, pCol: number): boolean {
-    let [dr, dc] = this.getAimOffset();
+    const [dr, dc] = this.getAimOffset();
     let tr = pRow + dr;
     let tc = pCol + dc;
+    // Direct drill hit against any nearby enemy in aim direction!
+    const strikeX = this.px + 0.5 + dc * 0.95;
+    const strikeY = this.py - 0.5 + dr * 0.95;
+    let hitEnemy = false;
+    const keptEnemies: EnemyEntity[] = [];
+    for (const ent of this.enemies.entities) {
+      if (Math.hypot(ent.x - strikeX, ent.y - 0.5 - strikeY) <= 0.95) {
+        hitEnemy = true;
+        const combatBonus =
+          Math.ceil((this.getRigUpgrades().combatTier || 0) / 2) + (this.hasRelic('REL_XENO_HUNTER') ? 1 : 0);
+        const drillDmg =
+          (this.overdriveTimer > 0 ? 5 : 1 + Math.floor((this.getRigUpgrades().drillTier || 0) / 2)) + combatBonus;
+        const drillIsoMult =
+          (1 + (this.getRigUpgrades().combatTier || 0) * 0.1) * (this.hasRelic('REL_XENO_HUNTER') ? 1.5 : 1);
+        const died = this.enemies.damageEnemy(ent, drillDmg, 'DRILL', (dc || this.facing) * 3.5, {
+          onEnemyKilled: (killedEnt, method) => {
+            const spec = ENEMY_SPECS[killedEnt.species];
+            const rewardIso = Math.round(spec.isoReward * drillIsoMult);
+            this.addIsotopes(rewardIso);
+            this.addMaterial(spec.matDrop, 1);
+            this.addOverdrive(9);
+            this.addStyle('ENEMY_KILL', 55);
+            this.spawnParticles(killedEnt.x, killedEnt.y - 0.5, spec.accentColor, 12);
+            this.addFloatingText(killedEnt.x, killedEnt.y - 1.1, `${spec.name.toUpperCase()}!`, `+${rewardIso} ISO`, spec.accentColor);
+            soundEngine.playDetonate(method === 'CRUSH' ? 3 : 2, Math.floor(killedEnt.x));
+          },
+        });
+        if (!died) {
+          this.spawnParticles(ent.x, ent.y - 0.5, ent.shieldFront ? '#FACC15' : '#FB7185', 6);
+          soundEngine.playDrill(ent.shieldFront, this.getRigUpgrades().drillTier);
+          if (ent.shieldFront) {
+            this.addFloatingText(ent.x, ent.y - 1.1, 'ESCUDO FRONTAL', 'USA GARFIO [G]', '#FACC15');
+          }
+          keptEnemies.push(ent);
+        }
+      } else {
+        keptEnemies.push(ent);
+      }
+    }
+    this.enemies.entities = keptEnemies;
+    if (hitEnemy) {
+      this.setActionPose('DRILL_STRIKE', 10);
+      this.triggerShake(2.8, 5);
+    }
+
     let target = tc >= 0 && tc < GRID_COLS && tr >= 0 ? this.getCell(tr, tc) : null;
 
     // Fallback: if aiming sideways at empty air, drill block beneath feet if present
@@ -3800,11 +5371,18 @@ export class EstratoSimulation {
       }
     }
 
-    if (!target || tc < 0 || tc >= GRID_COLS || tr < 0) return false;
-    if (target.state === 'EMPTY' || target.state === 'DETONATING') return false;
+    if (!target || tc < 0 || tc >= GRID_COLS || tr < 0) return hitEnemy;
+    if (target.state === 'EMPTY' || target.state === 'DETONATING') return hitEnemy;
 
     // Immune while IGNITING (GDD 3.2)
     if (target.state === 'IGNITING') return false;
+
+    // Elevator Gate interactive prompt (never broken by drill!)
+    if (target.kind === 'ELEVATOR_GATE') {
+      this.activityPulseFrames = 90;
+      this.tryInteractElevatorGate(tr, tc);
+      return true;
+    }
 
     // Rivet & Monolith immune to Drill
     if (target.kind === 'RIVET' || target.kind === 'MONOLITH' || target.kind === 'PHASE_KEY') {
@@ -3825,6 +5403,7 @@ export class EstratoSimulation {
       return true;
     }
 
+    this.activityPulseFrames = 90;
     this.drillAt(tr, tc, true);
     if (tr === pRow + 1 && tc === pCol) {
       this.targetCol = pCol;
@@ -3837,23 +5416,32 @@ export class EstratoSimulation {
   private drillAt(r: number, c: number, fromPlayer = false, allowPierce = true): void {
     const cell = this.getCell(r, c);
     if (cell.state === 'EMPTY' || cell.state === 'IGNITING') return;
+    if (cell.kind === 'ELEVATOR_GATE') {
+      this.tryInteractElevatorGate(r, c);
+      return;
+    }
 
+    this.clearCoyoteCrushIfAt(r, c);
     const upg = this.getRigUpgrades();
     const isOverdrive = this.overdriveTimer > 0;
     const [pDr, pDc] = this.getAimOffset();
 
     if (fromPlayer) {
+      this.activityPulseFrames = 90;
       this.setActionPose('DRILL_STRIKE', 10);
       this.camKickX = pDc * 1.6;
       this.camKickY = pDr * 1.6;
     }
 
-    // Lyra · Cadencia subtle rhythm bonus (non-punishing)
+    // Lyra · Cadencia subtle rhythm bonus (strictly rate-limited +0.35% O2 / 28 frames)
     if (fromPlayer && this.config.chassis === 'MKIV_METRONOMO') {
       if (soundEngine.isOnBeat()) {
         this.metronomeOnBeatFlash = 14;
         this.lastActionOnBeat = true;
-        this.oxygen = Math.min(this.maxOxygen, this.oxygen + 0.8);
+        if (this.frameCount - this.lyraLastBeatHealFrame >= 28) {
+          this.lyraLastBeatHealFrame = this.frameCount;
+          this.oxygen = Math.min(this.maxOxygen, this.oxygen + 0.35);
+        }
         this.addStyle('BEAT', 18);
       } else {
         this.lastActionOnBeat = false;
@@ -3871,8 +5459,10 @@ export class EstratoSimulation {
           next.state !== 'IGNITING' &&
           next.kind !== 'RIVET' &&
           next.kind !== 'MONOLITH' &&
+          next.kind !== 'BEDROCK' &&
           next.kind !== 'BREACH_SEAL' &&
-          next.kind !== 'BIFURCATION_SEAL'
+          next.kind !== 'BIFURCATION_SEAL' &&
+          next.kind !== 'ELEVATOR_GATE'
         ) {
           this.drillAt(pr, pc, true, false);
         }
@@ -3892,7 +5482,7 @@ export class EstratoSimulation {
           const xc = c + odc;
           if (xc >= 0 && xc < GRID_COLS && xr >= 0) {
             const xCell = this.getCell(xr, xc);
-            if (xCell.state !== 'EMPTY' && xCell.kind !== 'RIVET' && xCell.kind !== 'MONOLITH') {
+            if (xCell.state !== 'EMPTY' && xCell.kind !== 'RIVET' && xCell.kind !== 'MONOLITH' && xCell.kind !== 'BEDROCK' && xCell.kind !== 'ELEVATOR_GATE') {
               this.drillAt(xr, xc, false, false);
               this.fx.spawnShockArc(c + 0.5, r + 0.5, xc + 0.5, xr + 0.5, '#FACC15');
             }
@@ -3936,6 +5526,30 @@ export class EstratoSimulation {
       this.addFloatingText(c + 0.5, r, 'ESCORIA VOLÁTIL 5×5!', undefined, '#A3E635');
       soundEngine.playDetonate(3);
       this.recomputeClustersAndSupport();
+      return;
+    }
+
+    if (cell.kind === 'BEDROCK') {
+      if (!cell.maxHp) cell.maxHp = 14;
+      const dmg = isOverdrive ? 4 : upg.drillTier >= 4 ? 2 : 1;
+      cell.hp -= dmg;
+      cell.hitFlash = 5;
+      soundEngine.playDrill(true, upg.drillTier, c, 'SLAG');
+      soundEngine.pulseActivity(0.18);
+      this.spawnParticles(c + 0.5, r + 0.5, isOverdrive ? '#FACC15' : '#94A3B8', 7);
+      this.fx.spawnDrillFlash(r, c, this.aimDir, isOverdrive ? '#FACC15' : '#CBD5E1', true);
+      this.fx.spawnDrillJet(c + 0.5, r + 0.5, this.aimDir, '#94A3B8', true);
+      this.triggerShake(3.6, 5);
+      this.lastDrillEvent = { id: ++this.drillEventSeq, r, c, color: '#94A3B8', isSlag: true };
+      if (cell.hp <= 0) {
+        this.setCell(r, c, makeEmptyCell());
+        this.addMaterial('titanio', 2);
+        this.addMaterial('ferrita', 1);
+        this.addIsotopes(25);
+        this.emitDestruction(r, c, '#CBD5E1', 120, 'BEDROCK');
+        this.addFloatingText(c + 0.5, r - 0.1, 'ROCA MADRE FRACTURADA', '+2 TITANIO · +25 ISO', '#FACC15');
+        this.recomputeClustersAndSupport();
+      }
       return;
     }
 
@@ -4294,7 +5908,7 @@ export class EstratoSimulation {
     if (c < 0 || c >= GRID_COLS) return;
     for (let r = centerR - 2; r <= centerR + 2; r++) {
       const cell = this.getCell(r, c);
-      if (cell.state === 'SOLID' && cell.kind !== 'RIVET' && cell.kind !== 'MONOLITH') {
+      if (cell.state === 'SOLID' && cell.kind !== 'RIVET' && cell.kind !== 'MONOLITH' && cell.kind !== 'BEDROCK') {
         cell.state = 'WOBBLE';
         cell.wobbleMax = this.getCurrentWobbleFrames(r);
         cell.wobbleTimer = Math.floor(cell.wobbleMax * 0.5);
@@ -4426,7 +6040,8 @@ export class EstratoSimulation {
           stacked.kind !== 'RIVET' &&
           stacked.kind !== 'MONOLITH' &&
           stacked.kind !== 'BREACH_SEAL' &&
-          stacked.kind !== 'BIFURCATION_SEAL'
+          stacked.kind !== 'BIFURCATION_SEAL' &&
+          stacked.kind !== 'ELEVATOR_GATE'
         ) {
           const sk = stacked.kind || 'SOLID';
           this.setCell(sr, c, makeEmptyCell());
@@ -4475,6 +6090,24 @@ export class EstratoSimulation {
     const pRow = Math.max(0, Math.floor(this.py - 0.45));
     const pCol = Math.max(0, Math.min(GRID_COLS - 1, this.gridCol));
     const isBreaker = this.hasModule('BAL_OVERHEAD_BREAKER');
+
+    // Parry incoming enemy projectiles or close predators first if in range!
+    const parriedHostiles = this.enemies.tryParryAroundPlayer(this.px, this.py, 2.2, this.facing, {
+      onEnemyKilled: (kEnt) => {
+        const spec = ENEMY_SPECS[kEnt.species];
+        this.addIsotopes(spec.isoReward);
+        this.addMaterial(spec.matDrop, 1);
+      },
+      onText: (x, y, t, s, col) => this.addFloatingText(x, y, t, s, col || '#FACC15'),
+    });
+    if (parriedHostiles > 0) {
+      this.parries += parriedHostiles;
+      this.setActionPose('PARRY_SLASH', 14);
+      this.triggerCinematicMoment('DESVÍO CINÉTICO', 'IMPACTO REVERTIDO', '#FACC15', 0.45, 0.06, 3, 0);
+      soundEngine.playParry();
+      this.addOverdrive(20);
+      return 'PERFECT';
+    }
 
     let targetR = -1;
     let targetCell: Cell | null = null;
@@ -4599,6 +6232,7 @@ export class EstratoSimulation {
     this.fx.spawnLight(c + 0.5, r + 0.5, 2.5, '#67E8F9', 14, 0.38);
     this.fx.spawnCellularBurst(c + 0.5, r + 0.5, 'CRYO', '#A5F3FC', 12, 0.12);
     this.fx.spawnCellularBurst(c + 0.5, r + 0.3, 'STEAM', '#F0F9FF', thermalSteam ? 14 : 7, 0.08);
+    this.fluids.emitSplash(c + 0.5, r + 0.5, F_CRYO, 14);
     soundEngine.playCryoVent(c);
     if (thermalSteam) {
       soundEngine.playSteamHiss(c);
@@ -4644,6 +6278,7 @@ export class EstratoSimulation {
     this.fx.spawnLight(c + 0.5, r + 0.5, 3.0, '#FB7185', 16, 0.45);
     this.fx.applyShockwaveToParticles(c + 0.5, r + 0.5, 3.8, 2.6);
     this.fx.spawnCellularBurst(c + 0.5, r + 0.5, 'EMBER', '#FB923C', 16, 0.14);
+    this.fluids.emitSplash(c + 0.5, r + 0.5, F_LAVA, 16);
     soundEngine.playDetonate(3, c);
     soundEngine.pulseActivity(0.28);
     this.addStyle('MAGMA_BLAST', 40);
@@ -4677,6 +6312,7 @@ export class EstratoSimulation {
     this.fx.spawnLight(c + 0.5, r + 0.5, 3.2, '#A3E635', 16, 0.48);
     this.fx.applyShockwaveToParticles(c + 0.5, r + 0.5, 4.0, 2.8);
     this.fx.spawnCellularBurst(c + 0.5, r + 0.5, 'TOXIC', '#BEF264', 18, 0.14);
+    this.fluids.emitSplash(c + 0.5, r + 0.5, F_MIASMA, 18);
     soundEngine.playGasExplode(c);
     soundEngine.pulseActivity(0.28);
     this.addStyle('GAS_CHAIN', 45);
@@ -4694,6 +6330,7 @@ export class EstratoSimulation {
     soundEngine.playAcidMelt(c);
     this.fx.spawnLight(c + 0.5, r + 0.5, 2.4, '#4ADE80', 16, 0.4);
     this.fx.spawnCellularBurst(c + 0.5, r + 0.5, 'ACID', '#4ADE80', 18, 0.12);
+    this.fluids.emitSplash(c + 0.5, r + 0.5, F_ACID, 18);
 
     let melted = 0;
     let lowestRow = r;
@@ -4703,7 +6340,13 @@ export class EstratoSimulation {
         lowestRow = mr;
         continue;
       }
-      if (target.kind === 'RIVET' || target.kind === 'MONOLITH' || target.kind === 'BREACH_SEAL' || target.kind === 'BIFURCATION_SEAL') {
+      if (
+        target.kind === 'RIVET' ||
+        target.kind === 'MONOLITH' ||
+        target.kind === 'BREACH_SEAL' ||
+        target.kind === 'BIFURCATION_SEAL' ||
+        target.kind === 'ELEVATOR_GATE'
+      ) {
         break;
       }
       if (target.kind === 'SLAG') this.breakSlag(mr, c);
@@ -4827,7 +6470,7 @@ export class EstratoSimulation {
       const nc = c + dc;
       if (nc < 0 || nc >= GRID_COLS || nr < 0) continue;
       const adj = this.getCell(nr, nc);
-      if (adj.state === 'EMPTY') continue;
+      if (adj.state === 'EMPTY' || adj.kind === 'ELEVATOR_GATE') continue;
       if (adj.kind === 'SLAG') {
         adj.hp -= 2;
         adj.hitFlash = 5;
@@ -4939,6 +6582,7 @@ export class EstratoSimulation {
     soundEngine.playOxygenPickup();
     this.emitDestruction(r, c, '#4ADE80', 60, 'BIO_SPORE');
     this.fx.spawnCellularBurst(c + 0.5, r + 0.5, 'ACID', '#4ADE80', 14, 0.13);
+    this.fluids.emitSplash(c + 0.5, r + 0.5, F_MIASMA, 10);
     this.fx.spawnLight(c + 0.5, r + 0.5, 3.2, '#4ADE80', 22, 0.4);
     this.addFloatingText(c + 0.5, r - 0.1, 'ESPORA COSECHADA!', '+16% O₂ · +15% TÁCTICA', '#4ADE80');
   }
@@ -5004,7 +6648,7 @@ export class EstratoSimulation {
   public addResonance(amount: number): void {
     if (this.finished || this.config.mode === 'DUEL') return;
     const prev = this.resonanceCharge;
-    this.resonanceCharge = Math.min(100, this.resonanceCharge + amount * this.chargeSpeedMult * 0.38);
+    this.resonanceCharge = Math.min(100, this.resonanceCharge + amount * this.chargeSpeedMult * 0.22);
     if (prev < 100 && this.resonanceCharge >= 100) {
       soundEngine.playComboTierUp(6);
       this.addFloatingText(
@@ -5019,7 +6663,7 @@ export class EstratoSimulation {
   }
 
   public triggerOperatorResonance(): boolean {
-    if (this.finished || this.pendingStory || this.resonanceCharge < 100) return false;
+    if (this.finished || this.pendingStory || this.pendingElevator || this.pendingCinematic || this.resonanceCharge < 100) return false;
     this.resonanceCharge = 0;
     this.resonanceUsed++;
     const def = this.getChassisDef();
@@ -5045,30 +6689,38 @@ export class EstratoSimulation {
 
     switch (def.id) {
       case 'MKI_VERTICE': {
-        this.oxygen = Math.min(this.maxOxygen, this.oxygen + 12);
+        this.oxygen = Math.min(this.maxOxygen, this.oxygen + 6);
         for (let rr = pRow - 1; rr <= pRow + 1; rr++) {
           for (let cc = Math.max(0, pCol - 1); cc <= Math.min(GRID_COLS - 1, pCol + 1); cc++) {
             const c = this.getCell(rr, cc);
-            if (c.kind === 'SLAG') this.breakSlag(rr, cc);
+            if (c.kind === 'SLAG') {
+              c.hp -= 2;
+              c.hitFlash = 6;
+              if (c.hp <= 0) this.breakSlag(rr, cc);
+            }
           }
         }
-        this.addFloatingText(this.px + 0.5, this.py - 1.3, 'DESCARGA DE VÁLVULA!', '+12% O₂ · ESCORIA ROTA', def.accentColor, 1.15);
+        this.addFloatingText(this.px + 0.5, this.py - 1.3, 'DESCARGA DE VÁLVULA!', '+6% O₂ · -2 HP ESCORIA', def.accentColor, 1.15);
         break;
       }
       case 'MKI_BRISA': {
         this.vy = Math.min(this.vy, -5.5);
         this.playerFallRows = 0;
-        this.invulnTimer = Math.max(this.invulnTimer, 150);
-        this.addOverdrive(15);
-        this.addFloatingText(this.px + 0.5, this.py - 1.3, 'CORRIENTE ASCENDENTE!', '2,5s INVULN · +15% OVR', def.accentColor, 1.15);
+        this.invulnTimer = Math.max(this.invulnTimer, 96);
+        for (let rr = Math.max(this.minPrunedRow, pRow - 4); rr < pRow; rr++) {
+          const wCell = this.getCell(rr, pCol);
+          if (wCell.state === 'WOBBLE') wCell.state = 'SOLID';
+        }
+        this.overdrive = Math.min(100, this.overdrive + 10);
+        this.addFloatingText(this.px + 0.5, this.py - 1.3, 'CORRIENTE ASCENDENTE!', '1,6s INVULN · TECHO FIJO · +10% OVR', def.accentColor, 1.15);
         break;
       }
       case 'MKII_ESPECTRO': {
         const stratum = this.getStratumForRow(pRow + 1);
         const targetCol = this.rng.int(0, Math.max(1, stratum.colorCount) - 1);
         let changed = 0;
-        for (let rr = pRow + 1; rr <= pRow + 2 && changed < 4; rr++) {
-          for (let cc = Math.max(0, pCol - 1); cc <= Math.min(GRID_COLS - 1, pCol + 1) && changed < 4; cc++) {
+        for (let rr = pRow + 1; rr <= pRow + 2 && changed < 3; rr++) {
+          for (let cc = Math.max(0, pCol - 1); cc <= Math.min(GRID_COLS - 1, pCol + 1) && changed < 3; cc++) {
             const cell = this.getCell(rr, cc);
             if (cell.state === 'SOLID' && cell.kind === 'SOLID') {
               cell.color = targetCol;
@@ -5098,7 +6750,6 @@ export class EstratoSimulation {
       case 'MKVII_PIRO': {
         const stratum = this.getStratumForRow(pRow + 1);
         let bestColor = 0;
-        let ignited = false;
         for (let cc = Math.max(0, pCol - 1); cc <= Math.min(GRID_COLS - 1, pCol + 1); cc++) {
           const cand = this.getCell(pRow + 1, cc);
           if (cand.kind === 'SOLID' && cand.color >= 0) {
@@ -5111,34 +6762,39 @@ export class EstratoSimulation {
           if (cell.state === 'SOLID' && (cell.kind === 'SOLID' || cell.kind === 'PHASE')) {
             cell.kind = 'SOLID';
             cell.color = bestColor % Math.max(1, stratum.colorCount);
-            ignited = true;
           }
         }
-        if (!ignited) this.triggerBlastArea(pRow + 1, pCol, 1, true);
-        this.addFloatingText(this.px + 0.5, this.py - 1.3, 'IGNI-IGNICIÓN!', 'REACCIÓN PIROCLÁSTICA', def.accentColor, 1.15);
+        for (let rr = Math.max(this.minPrunedRow, pRow - 10); rr <= pRow + 14; rr++) {
+          const row = this.grid.get(rr);
+          if (!row) continue;
+          for (let cc = 0; cc < GRID_COLS; cc++) {
+            if (row[cc].state === 'IGNITING') row[cc].fuseTimer += 48;
+          }
+        }
+        this.addFloatingText(this.px + 0.5, this.py - 1.3, 'IGNI-IGNICIÓN!', '3 BLOQUES · +0,8s MECHAS', def.accentColor, 1.15);
         break;
       }
       case 'MKIV_METRONOMO': {
-        this.oxygenFreezeTimer = Math.max(this.oxygenFreezeTimer, 240);
-        this.addStyle('RESONANCE_BEAT', 90);
+        this.oxygenFreezeTimer = Math.max(this.oxygenFreezeTimer, 150);
+        this.addStyle('RESONANCE_BEAT', 65);
         this.comboTimerFrames = Math.max(this.comboTimerFrames, this.comboMaxTimerFrames);
-        this.addFloatingText(this.px + 0.5, this.py - 1.3, 'CADENCIA CERO!', 'O₂ PAUSADO 4s · +ESTILO', def.accentColor, 1.15);
+        this.addFloatingText(this.px + 0.5, this.py - 1.3, 'CADENCIA CERO!', 'O₂ PAUSADO 2,5s · +ESTILO', def.accentColor, 1.15);
         break;
       }
       case 'MKV_TITAN': {
-        this.kineticShields += 1;
-        this.invulnTimer = Math.max(this.invulnTimer, 90);
+        if (this.kineticShields < 2) this.kineticShields += 1;
+        this.invulnTimer = Math.max(this.invulnTimer, 60);
         for (let rr = Math.max(this.minPrunedRow, pRow - 4); rr < pRow; rr++) {
           const cell = this.getCell(rr, pCol);
           if (cell.state === 'WOBBLE') cell.state = 'SOLID';
         }
-        this.addFloatingText(this.px + 0.5, this.py - 1.3, 'BASTIÓN ABISAL!', '+1 ESCUDO CINÉTICO', def.accentColor, 1.15);
+        this.addFloatingText(this.px + 0.5, this.py - 1.3, 'BASTIÓN ABISAL!', '+1 ESCUDO (MÁX. 2) · TECHO FIJO', def.accentColor, 1.15);
         break;
       }
       case 'MKVI_QUANTUM': {
         let pulledO2 = 0;
-        for (let rr = Math.max(this.minPrunedRow, pRow - 4); rr <= pRow + 4; rr++) {
-          for (let cc = 0; cc < GRID_COLS; cc++) {
+        for (let rr = Math.max(this.minPrunedRow, pRow - 3); rr <= pRow + 3; rr++) {
+          for (let cc = Math.max(0, pCol - 3); cc <= Math.min(GRID_COLS - 1, pCol + 3); cc++) {
             const qCell = this.getCell(rr, cc);
             if (qCell.kind === 'OXYGEN' && qCell.state !== 'EMPTY' && qCell.state !== 'DETONATING') {
               this.collectOxygenCapsule(rr, cc);
@@ -5146,12 +6802,12 @@ export class EstratoSimulation {
             }
           }
         }
-        this.addOverdrive(22);
+        this.overdrive = Math.min(100, this.overdrive + 12);
         this.addFloatingText(
           this.px + 0.5,
           this.py - 1.3,
           'PULSO ENTRELAZADO!',
-          pulledO2 > 0 ? `+22% OVR · ${pulledO2} O₂` : '+22% OVERDRIVE',
+          pulledO2 > 0 ? `+12% OVR · ${pulledO2} O₂` : '+12% OVERDRIVE',
           def.accentColor,
           1.15
         );
@@ -5167,9 +6823,10 @@ export class EstratoSimulation {
   }
 
   public triggerOperatorTactical(): boolean {
-    if (this.finished || this.pendingStory || this.tacticalCooldown > 0) return false;
+    if (this.finished || this.pendingStory || this.pendingElevator || this.pendingCinematic || this.tacticalCooldown > 0) return false;
     const def = this.getChassisDef();
     this.tacticalCooldown = this.tacticalMaxCooldown;
+    this.activityPulseFrames = 90;
     const pRow = Math.max(0, this.gridRow);
     const pCol = Math.max(0, Math.min(GRID_COLS - 1, this.gridCol));
 
@@ -5181,21 +6838,31 @@ export class EstratoSimulation {
 
     switch (def.id) {
       case 'MKI_VERTICE': {
-        for (let rr = pRow + 1; rr <= pRow + 3; rr++) {
-          const target = this.getCell(rr, pCol);
-          if (target.kind === 'RIVET' || target.kind === 'MONOLITH' || target.kind === 'BREACH_SEAL') break;
-          if (target.state !== 'EMPTY') this.drillAt(rr, pCol, false, false);
+        for (let rr = Math.max(this.minPrunedRow, pRow - 4); rr < pRow; rr++) {
+          const wCell = this.getCell(rr, pCol);
+          if (wCell.state === 'WOBBLE') wCell.state = 'SOLID';
         }
-        for (const sc of [pCol - 1, pCol + 1]) {
-          if (sc >= 0 && sc < GRID_COLS) {
-            const side = this.getCell(pRow + 1, sc);
-            if (side.kind === 'SLAG') {
-              side.hp -= 2;
-              if (side.hp <= 0) this.breakSlag(pRow + 1, sc);
-            }
+        const adjTargets: [number, number][] = [
+          [pRow + 1, pCol],
+          [pRow, pCol + (this.facing >= 0 ? 1 : -1)],
+          [pRow, pCol - (this.facing >= 0 ? 1 : -1)],
+        ];
+        for (const [tr, tc] of adjTargets) {
+          if (tc < 0 || tc >= GRID_COLS || tr < 0) continue;
+          const target = this.getCell(tr, tc);
+          if (
+            target.state !== 'EMPTY' &&
+            target.kind !== 'RIVET' &&
+            target.kind !== 'MONOLITH' &&
+            target.kind !== 'BREACH_SEAL' &&
+            target.kind !== 'BIFURCATION_SEAL' &&
+            target.kind !== 'ELEVATOR_GATE'
+          ) {
+            this.drillAt(tr, tc, false, false);
+            break;
           }
         }
-        this.addFloatingText(this.px + 0.5, this.py - 1.3, 'PULSO PERFORADOR!', '3 BLOQUES · ESCORIA', def.accentColor);
+        this.addFloatingText(this.px + 0.5, this.py - 1.3, 'ANCLA DE VÁLVULA!', 'TECHO FIJO · 1 BLOQUE ROTO', def.accentColor);
         break;
       }
       case 'MKII_ESPECTRO': {
@@ -5209,96 +6876,99 @@ export class EstratoSimulation {
             this.fx.spawnSwapTrail(pRow + 1, pCol, pRow + 1, oppCol, '#38BDF8', '#A78BFA');
           }
         }
-        this.invulnTimer = Math.max(this.invulnTimer, 72);
-        this.addFloatingText(this.px + 0.5, this.py - 1.3, 'CAMBIO FANTASMA!', 'ESPEJO · 1,2s INVULN', def.accentColor);
+        this.invulnTimer = Math.max(this.invulnTimer, 30);
+        this.addFloatingText(this.px + 0.5, this.py - 1.3, 'PULSO DE INVERSIÓN!', 'ESPEJO · 0,5s INVULN', def.accentColor);
         break;
       }
       case 'MKI_BRISA': {
-        this.oxygenFreezeTimer = Math.max(this.oxygenFreezeTimer, 300);
-        this.oxygen = Math.min(this.maxOxygen, this.oxygen + 10);
-        for (let rr = Math.max(this.minPrunedRow, pRow - 3); rr <= pRow; rr++) {
-          const cell = this.getCell(rr, pCol);
-          if (cell.state === 'WOBBLE') cell.state = 'SOLID';
+        // Pure mobility dorsal jetpack: elevate 1-3 clean rows upward (zero O2 heal or freeze)
+        const phasesIgniting = def.phasesThroughIgniting;
+        let climbRows = 0;
+        for (let step = 1; step <= 3; step++) {
+          const upR = pRow - step;
+          if (upR < 0) break;
+          const upCell = this.getCell(upR, pCol);
+          if (isPassableForPlayer(upCell, phasesIgniting)) {
+            climbRows = step;
+          } else {
+            break;
+          }
         }
-        this.addFloatingText(this.px + 0.5, this.py - 1.3, 'VELO TÉRMICO!', '+10% O₂ · 5s CRIO', def.accentColor);
+        if (climbRows > 0) {
+          this.targetRow = pRow - climbRows;
+          this.gridRow = this.targetRow;
+          this.py = this.targetRow + 1;
+        }
+        this.vy = -4.5;
+        this.playerFallRows = 0;
+        this.playerState = 'moving';
+        this.isFallingPlayer = false;
+        this.fx.spawnCellularBurst(this.px + 0.5, this.py - 0.2, 'SPARK', '#38BDF8', 14, 0.14);
+        soundEngine.playDash();
+        this.addFloatingText(this.px + 0.5, this.py - 1.3, 'IMPULSO VERTICAL!', `JETPACK +${climbRows} FILAS`, def.accentColor);
         break;
       }
       case 'MKIII_YUNQUE': {
-        this.triggerBlastArea(pRow + 1, pCol, 1, false);
         for (let rr = Math.max(0, pRow - 1); rr <= pRow + 2; rr++) {
           for (let cc = Math.max(0, pCol - 2); cc <= Math.min(GRID_COLS - 1, pCol + 2); cc++) {
             const c = this.getCell(rr, cc);
-            if (c.kind === 'SLAG') {
+            if (c.kind === 'SLAG' || c.kind === 'CRYO_SLAG') {
               c.hp -= 2;
-              if (c.hp <= 0) this.breakSlag(rr, cc);
+              c.hitFlash = 6;
+              if (c.hp <= 0) {
+                if (c.kind === 'CRYO_SLAG') this.breakCryoSlag(rr, cc);
+                else this.breakSlag(rr, cc);
+              }
             }
           }
         }
-        if (this.kineticShields < 3) this.kineticShields += 1;
-        this.addFloatingText(this.px + 0.5, this.py - 1.3, 'MARTILLO BASTIÓN!', 'ESCORIA ROTA · +ESCUDO', def.accentColor);
+        this.addFloatingText(this.px + 0.5, this.py - 1.3, 'CUÑA DE CARBURO!', '-2 HP A ESCORIA CERCANA', def.accentColor);
         break;
       }
       case 'MKIV_METRONOMO': {
-        for (let cc = Math.max(0, pCol - 1); cc <= Math.min(GRID_COLS - 1, pCol + 1); cc++) {
-          const c = this.getCell(pRow + 1, cc);
-          if (c.kind === 'SLAG') {
-            c.hp -= 2;
-            if (c.hp <= 0) this.breakSlag(pRow + 1, cc);
-          } else if (c.state !== 'EMPTY' && c.kind !== 'RIVET' && c.kind !== 'MONOLITH') {
-            this.drillAt(pRow + 1, cc, false, false);
-          }
-        }
-        const onBeat = soundEngine.isOnBeat(0.32);
-        if (onBeat) {
-          this.oxygen = Math.min(this.maxOxygen, this.oxygen + 12);
-          this.tacticalCooldown = Math.round(this.tacticalCooldown * 0.65);
-        }
-        this.addFloatingText(
-          this.px + 0.5,
-          this.py - 1.3,
-          onBeat ? 'SÍNCOPE PERFECTA!' : 'SÍNCOPE SÓNICA!',
-          onBeat ? '+12% O₂ · -35% ENFRIAM.' : 'BARRIDO 3×1',
-          def.accentColor
-        );
+        this.oxygenFreezeTimer = Math.max(this.oxygenFreezeTimer, 90);
+        this.comboTimerFrames = Math.max(this.comboTimerFrames, this.comboMaxTimerFrames);
+        this.addFloatingText(this.px + 0.5, this.py - 1.3, 'ACORDE SENSORIAL!', 'PAUSA O₂ 1,5s · COMBO RENOVADO', def.accentColor);
         break;
       }
       case 'MKV_TITAN': {
-        for (let rr = pRow + 1; rr <= pRow + 2; rr++) {
-          for (let cc = Math.max(0, pCol - 1); cc <= Math.min(GRID_COLS - 1, pCol + 1); cc++) {
-            const c = this.getCell(rr, cc);
-            if (c.kind === 'SLAG') this.breakSlag(rr, cc);
-            else if (c.state !== 'EMPTY' && c.kind !== 'RIVET' && c.kind !== 'MONOLITH' && c.kind !== 'BREACH_SEAL') {
-              this.drillAt(rr, cc, false, false);
-            }
-          }
-        }
-        if (this.kineticShields < 4) this.kineticShields += 1;
-        this.addFloatingText(this.px + 0.5, this.py - 1.3, 'APLASTAMIENTO TITÁN!', 'BOLSILLO 3×2 · +ESCUDO', def.accentColor);
+        this.overheadGuardTimer = Math.max(this.overheadGuardTimer, 132);
+        this.addFloatingText(this.px + 0.5, this.py - 1.3, 'DOMO HIDRÁULICO!', 'ESCUDO SUPERIOR 2,2s', def.accentColor);
         break;
       }
       case 'MKVI_QUANTUM': {
-        const stratum = this.getStratumForRow(pRow + 2);
+        for (let rr = Math.max(this.minPrunedRow, pRow - 4); rr < pRow; rr++) {
+          const wCell = this.getCell(rr, pCol);
+          if (wCell.state === 'WOBBLE') wCell.state = 'SOLID';
+        }
+        const stratum = this.getStratumForRow(pRow + 1);
         const modColors = Math.max(2, stratum.colorCount);
-        for (let rr = pRow + 1; rr <= pRow + 3; rr++) {
-          for (let cc = Math.max(0, pCol - 1); cc <= Math.min(GRID_COLS - 1, pCol + 1); cc++) {
-            const cell = this.getCell(rr, cc);
-            if (cell.state === 'SOLID' && (cell.kind === 'SOLID' || cell.kind === 'PHASE')) {
-              cell.kind = 'SOLID';
-              cell.color = (cc === pCol ? 0 : 1) % modColors;
-            }
+        const c1 = pCol;
+        const c2 = Math.max(0, Math.min(GRID_COLS - 1, pCol + (this.facing >= 0 ? 1 : -1)));
+        const refCell = this.getCell(pRow + 1, c1);
+        const targetCol = refCell.color >= 0 ? refCell.color : this.rng.int(0, modColors - 1);
+        for (const cc of [c1, c2]) {
+          const b = this.getCell(pRow + 1, cc);
+          if (b.state === 'SOLID' && (b.kind === 'SOLID' || b.kind === 'PHASE')) {
+            b.kind = 'SOLID';
+            b.color = targetCol % modColors;
           }
         }
-        this.addFloatingText(this.px + 0.5, this.py - 1.3, 'PULSO ENTRÓPICO!', 'MATRIZ 3×3 ALINEADA', def.accentColor);
+        this.addFloatingText(this.px + 0.5, this.py - 1.3, 'DESFASE LOCAL!', 'TECHO FIJO · 2 BLOQUES SINCRO', def.accentColor);
         break;
       }
       case 'MKVII_PIRO': {
-        this.triggerBlastArea(pRow + 1, pCol, 1, false);
-        for (let rr = pRow + 1; rr <= pRow + 2; rr++) {
-          for (let cc = Math.max(0, pCol - 1); cc <= Math.min(GRID_COLS - 1, pCol + 1); cc++) {
-            this.emberCells.push({ r: rr, c: cc, timer: 180 });
+        for (let rr = Math.max(this.minPrunedRow, pRow - 10); rr <= pRow + 14; rr++) {
+          const row = this.grid.get(rr);
+          if (!row) continue;
+          for (let cc = 0; cc < GRID_COLS; cc++) {
+            if (row[cc].state === 'IGNITING') row[cc].fuseTimer += 66;
           }
         }
-        this.addFloatingText(this.px + 0.5, this.py - 1.3, 'ANTORCHA PIRA!', 'CRÁTER + BRASAS', def.accentColor);
+        const emberCol2 = Math.max(0, Math.min(GRID_COLS - 1, pCol + (this.facing >= 0 ? 1 : -1)));
+        this.emberCells.push({ r: pRow + 1, c: pCol, timer: 150 });
+        if (emberCol2 !== pCol) this.emberCells.push({ r: pRow + 1, c: emberCol2, timer: 150 });
+        this.addFloatingText(this.px + 0.5, this.py - 1.3, 'ESTABILIZADOR DE MECHA!', '+1,1s MECHAS · 2 BRASAS', def.accentColor);
         break;
       }
     }
@@ -5346,7 +7016,7 @@ export class EstratoSimulation {
     this.recordMineralStats('OXYGEN', r);
     this.o2CapsulesCollected++;
     if (this.tutorialStep > 0) this.tutorialO2Collected++;
-    const heal = 20 + (this.getChassisDef().o2CapsuleBonus ?? 0);
+    const heal = 16 + (this.getChassisDef().o2CapsuleBonus ?? 0);
     this.oxygen = Math.min(this.maxOxygen, this.oxygen + heal);
     if (this.hasRelic('REL_CRYO_VALVE')) {
       this.oxygenFreezeTimer = Math.max(this.oxygenFreezeTimer, 120);
@@ -5367,8 +7037,388 @@ export class EstratoSimulation {
 
   private getSwapReach(): number {
     let reach = this.getChassisDef().baseSwapReach;
-    if (this.hasModule('QUA_REACH') || this.getSynergyTier('CUANTICO') >= 1) reach = 2;
-    return reach;
+    const tetherTier = this.getRigUpgrades().tetherTier || 0;
+    if (tetherTier >= 2) reach += tetherTier >= 4 ? 2 : 1;
+    if (this.hasModule('QUA_REACH') || this.getSynergyTier('CUANTICO') >= 1) reach += 1;
+    return Math.min(5, reach);
+  }
+
+  public trySwapCellsAt(r1: number, c1: number, r2: number, c2: number): boolean {
+    if (this.finished || this.pendingStory || this.pendingElevator || this.pendingCinematic || this.swapCooldown > 0) return false;
+    const curRow = Math.max(0, this.gridRow);
+    const curCol = Math.max(0, this.gridCol);
+    const reach = this.getSwapReach();
+    if (Math.max(Math.abs(r1 - curRow), Math.abs(c1 - curCol)) > reach + 1) return false;
+    if (c1 < 0 || c1 >= GRID_COLS || c2 < 0 || c2 >= GRID_COLS || r1 < 0 || r2 < 0) return false;
+    const cell1 = this.getCell(r1, c1);
+    const cell2 = this.getCell(r2, c2);
+    if (cell1.state === 'EMPTY' && cell2.state === 'EMPTY') return false;
+    if (cell1.state === 'IGNITING' || cell2.state === 'IGNITING' || cell1.state === 'DETONATING' || cell2.state === 'DETONATING') {
+      return false;
+    }
+    if (!isSwappableKind(cell1.kind) || !isSwappableKind(cell2.kind)) {
+      soundEngine.playThermalDud();
+      return false;
+    }
+    this.performSwap(r1, c1, r2, c2);
+    this.activeTetherBeam = {
+      fromX: this.px + 0.5,
+      fromY: this.py - 0.5,
+      toX: c2 + 0.5,
+      toY: r2 + 0.5,
+      kind: 'SWAP',
+      life: 10,
+      maxLife: 10,
+      color: '#38BDF8',
+    };
+    return true;
+  }
+
+  public triggerDirectionalTether(): boolean {
+    if (this.finished || this.pendingStory || this.pendingElevator || this.pendingCinematic || this.tetherCooldown > 0) return false;
+    const curRow = Math.max(0, this.gridRow);
+    const curCol = Math.max(0, Math.min(GRID_COLS - 1, this.gridCol));
+    const maxRange = this.getTetherRange();
+
+    // 1. Prioritize locking enemy in aim direction if available!
+    const enemyHit = this.enemies.findTetherTarget(this.px, this.py, this.aimDir, maxRange);
+    if (enemyHit) {
+      return this.triggerTetherAt(Math.floor(enemyHit.y - 0.5), Math.floor(enemyHit.x));
+    }
+
+    const [dr, dc] = this.getAimOffset();
+    const stepCap = Math.max(2, Math.floor(maxRange));
+
+    // 2. When aiming horizontally or vertically up, cast along aim line
+    if (this.aimDir !== 'DOWN') {
+      for (let dist = 1; dist <= stepCap; dist++) {
+        const tr = curRow + dr * dist;
+        const tc = curCol + dc * dist;
+        if (tc < 0 || tc >= GRID_COLS || tr < this.minPrunedRow) break;
+        const cell = this.getCell(tr, tc);
+        if (cell.state !== 'EMPTY') {
+          return this.triggerTetherAt(tr, tc);
+        }
+      }
+      // If aiming UP in an open pit with no direct center rock, check diagonal scalable ledges!
+      if (this.aimDir === 'UP') {
+        const ledgeDirs = [this.facing, (this.facing * -1) as -1 | 1];
+        for (const ld of ledgeDirs) {
+          for (let upDist = 1; upDist <= Math.min(3, stepCap); upDist++) {
+            const lr = curRow - upDist;
+            const lc = curCol + ld;
+            if (lc < 0 || lc >= GRID_COLS || lr < this.minPrunedRow + 1) continue;
+            if (this.getTetherMaterialStatus(lr, lc).ok && this.getCell(lr - 1, lc).state === 'EMPTY') {
+              return this.triggerTetherAt(lr, lc);
+            }
+          }
+        }
+      }
+      return false;
+    }
+
+    // 3. When aiming DOWN: extract block directly beneath feet into a safe pocket, or pull nearby O2/rock
+    const belowCell = this.getCell(curRow + 1, curCol);
+    if (belowCell.state !== 'EMPTY') {
+      return this.triggerTetherAt(curRow + 1, curCol);
+    }
+    return false;
+  }
+
+  public triggerTetherAt(targetR: number, targetC: number): boolean {
+    if (this.finished || this.pendingStory || this.pendingElevator || this.pendingCinematic || this.tetherCooldown > 0) return false;
+    const curRow = Math.max(0, this.gridRow);
+    const curCol = Math.max(0, Math.min(GRID_COLS - 1, this.gridCol));
+    const tetherTier = this.getRigUpgrades().tetherTier || 0;
+    const maxRange = this.getTetherRange();
+    const dist = Math.hypot(targetC - curCol, targetR - curRow);
+    if (dist > maxRange + 0.45) {
+      this.addFloatingText(targetC + 0.5, targetR, 'FUERA DE ALCANCE', undefined, '#94A3B8');
+      return false;
+    }
+
+    // Check enemy near target coordinates first
+    const hitEnemy = this.enemies.entities.find(
+      (e) => Math.hypot(e.x - (targetC + 0.5), e.y - 0.5 - (targetR + 0.5)) <= 1.15
+    );
+    if (hitEnemy) {
+      this.tetherCooldown = this.tetherMaxCooldown;
+      const o2Cost = tetherTier >= 4 ? 1 : 2;
+      if (this.oxygen > 1) this.oxygen = Math.max(1, this.oxygen - o2Cost);
+      this.climbStamina = Math.max(0, this.climbStamina - 14);
+      this.setActionPose('TETHER_CAST', 12);
+      const pullDir = Math.sign(this.px + 0.5 - hitEnemy.x) || 1;
+      const combatTier = this.getRigUpgrades().combatTier || 0;
+      const tetherDmg = 2 + Math.ceil(combatTier / 2) + (this.hasRelic('REL_XENO_HUNTER') ? 1 : 0);
+      const tetherIsoMult = (1 + combatTier * 0.1) * (this.hasRelic('REL_XENO_HUNTER') ? 1.5 : 1);
+      const died = this.enemies.damageEnemy(hitEnemy, tetherDmg, 'TETHER', pullDir * 4.5, {
+        onEnemyKilled: (killedEnt) => {
+          const spec = ENEMY_SPECS[killedEnt.species];
+          this.addIsotopes(Math.round(spec.isoReward * tetherIsoMult));
+          this.addMaterial(spec.matDrop, 1);
+          this.addOverdrive(8);
+          this.spawnParticles(killedEnt.x, killedEnt.y - 0.5, spec.accentColor, 12);
+        },
+      });
+      if (!died && this.hasRelic('REL_TETHER_WINCH')) {
+        hitEnemy.state = 'STUNNED';
+        hitEnemy.stateTimer = Math.max(hitEnemy.stateTimer || 0, 108);
+      }
+      this.enemies.entities = this.enemies.entities.filter((e) => e.hp > 0);
+      this.activeTetherBeam = {
+        fromX: this.px + 0.5,
+        fromY: this.py - 0.5,
+        toX: hitEnemy.x,
+        toY: hitEnemy.y - 0.5,
+        kind: 'ENEMY',
+        life: 14,
+        maxLife: 14,
+        color: '#FACC15',
+      };
+      soundEngine.playSwap(targetC);
+      if (!died) {
+        this.addFloatingText(hitEnemy.x, hitEnemy.y - 1.2, 'ESCUDO ARRANCADO', 'ATURDIDO', '#FACC15');
+      }
+      return true;
+    }
+
+    if (targetC < 0 || targetC >= GRID_COLS || targetR < this.minPrunedRow) return false;
+    const matStatus = this.getTetherMaterialStatus(targetR, targetC);
+    const targetCell = this.getCell(targetR, targetC);
+
+    // Fail safely when block material lacks anchor consistency or is hazardous (never fling player!)
+    if (!matStatus.ok) {
+      this.tetherCooldown = Math.max(this.tetherCooldown, 48);
+      this.activeTetherBeam = {
+        fromX: this.px + 0.5,
+        fromY: this.py - 0.5,
+        toX: targetC + 0.5,
+        toY: targetR + 0.5,
+        kind: 'GRAPPLE',
+        life: 8,
+        maxLife: 8,
+        color: '#F43F5E',
+      };
+      soundEngine.playThermalDud();
+      this.spawnParticles(targetC + 0.5, targetR + 0.5, '#F43F5E', 6);
+      if (matStatus.mode === 'HAZARD') {
+        if (this.oxygen > 1) this.oxygen = Math.max(1, this.oxygen - 2);
+        this.hurtFlashTimer = 6;
+      }
+      this.addFloatingText(targetC + 0.5, targetR - 0.2, matStatus.reason || 'SIN AGARRE', undefined, '#F43F5E');
+      return false;
+    }
+
+    // Oxygen capsule remote reel straight to player (requires clear tether consistency)
+    if (matStatus.mode === 'OXYGEN') {
+      this.tetherCooldown = Math.round(this.tetherMaxCooldown * 0.85);
+      const o2Cost = tetherTier >= 4 ? 1 : 2;
+      if (this.oxygen > 1) this.oxygen = Math.max(1, this.oxygen - o2Cost);
+      this.setActionPose('TETHER_CAST', 12);
+      this.activeTetherBeam = {
+        fromX: this.px + 0.5,
+        fromY: this.py - 0.5,
+        toX: targetC + 0.5,
+        toY: targetR + 0.5,
+        kind: 'PULL',
+        life: 12,
+        maxLife: 12,
+        color: '#38BDF8',
+      };
+      this.collectOxygenCapsule(targetR, targetC);
+      return true;
+    }
+
+    const phasesIgniting = this.getChassisDef().phasesThroughIgniting;
+
+    // 1. Grapple-Climb / Precision Ledge Vault (target strictly above feet, or adjacent chest-height ledge with open top)
+    const isElevatedSideLedge =
+      targetR === curRow && Math.abs(targetC - curCol) === 1 && targetR - 1 >= this.minPrunedRow && this.getCell(targetR - 1, targetC).state === 'EMPTY';
+
+    if (targetR < curRow || isElevatedSideLedge) {
+      const maxClimbRows = tetherTier >= 2 ? 3 : 2;
+      if (curRow - targetR > maxClimbRows) {
+        soundEngine.playThermalDud();
+        this.addFloatingText(targetC + 0.5, targetR, 'DEMASIADO ALTO · MEJORA GARFIO', undefined, '#FACC15');
+        return false;
+      }
+
+      const o2Cost = tetherTier >= 4 ? 1 : 2;
+
+      // Case A: Safe direct vault onto a solid ledge top if (targetR - 1, targetC) is passable
+      if (
+        targetC !== curCol &&
+        targetR - 1 >= this.minPrunedRow &&
+        isPassableForPlayer(this.getCell(targetR - 1, targetC), phasesIgniting) &&
+        Math.abs(targetC - curCol) <= 2
+      ) {
+        const destRow = targetR - 1;
+        // Verify head clearance directly above player before ascending
+        if (destRow < curRow && !isPassableForPlayer(this.getCell(Math.max(0, curRow - 1), curCol), phasesIgniting)) {
+          soundEngine.playThermalDud();
+          this.addFloatingText(curCol + 0.5, curRow - 0.5, 'TECHO BLOQUEADO', undefined, '#F43F5E');
+          return false;
+        }
+        this.tetherCooldown = this.tetherMaxCooldown;
+        if (this.oxygen > 1) this.oxygen = Math.max(1, this.oxygen - o2Cost);
+        this.climbStamina = Math.max(0, this.climbStamina - 16);
+        this.isClimbing = true;
+        this.isWallClinging = false;
+        this.playerState = 'moving';
+        this.isFallingPlayer = false;
+        this.playerFallRows = 0;
+        this.vy = 0;
+        this.facing = targetC > curCol ? 1 : -1;
+        this.targetCol = targetC;
+        this.targetRow = destRow;
+        this.gridCol = targetC;
+        this.gridRow = destRow;
+        this.setActionPose('GRAPPLE_REEL', 14);
+        if (matStatus.mode === 'FRAGILE_ANCHOR') {
+          targetCell.state = 'WOBBLE';
+          targetCell.wobbleMax = this.getCurrentWobbleFrames(targetR);
+          targetCell.wobbleTimer = Math.floor(targetCell.wobbleMax * 0.5);
+        }
+        this.activeTetherBeam = {
+          fromX: this.px + 0.5,
+          fromY: this.py - 0.5,
+          toX: targetC + 0.5,
+          toY: targetR + 0.3,
+          kind: 'GRAPPLE',
+          life: 14,
+          maxLife: 14,
+          color: '#38BDF8',
+        };
+        this.spawnParticles(targetC + 0.5, targetR + 0.3, '#38BDF8', 8);
+        soundEngine.playClimb();
+        return true;
+      }
+
+      // Case B: Controlled vertical reel straight up open shaft (NEVER sideways flinging!)
+      if (!isPassableForPlayer(this.getCell(Math.max(0, curRow - 1), curCol), phasesIgniting)) {
+        soundEngine.playThermalDud();
+        this.addFloatingText(curCol + 0.5, curRow - 0.5, 'TECHO BLOQUEADO', undefined, '#F43F5E');
+        return false;
+      }
+
+      this.tetherCooldown = this.tetherMaxCooldown;
+      if (this.oxygen > 1) this.oxygen = Math.max(1, this.oxygen - o2Cost);
+      this.climbStamina = Math.max(0, this.climbStamina - 16);
+      this.setActionPose('GRAPPLE_REEL', 16);
+      this.targetCol = curCol;
+      this.gridCol = curCol;
+      this.playerState = 'falling';
+      this.isFallingPlayer = true;
+      this.playerFallRows = 0;
+      const liftRows = Math.max(1, curRow - targetR);
+      this.vy = -Math.min(13.2, 9.2 + liftRows * 1.4);
+      if (matStatus.mode === 'FRAGILE_ANCHOR') {
+        targetCell.state = 'WOBBLE';
+        targetCell.wobbleMax = this.getCurrentWobbleFrames(targetR);
+        targetCell.wobbleTimer = Math.floor(targetCell.wobbleMax * 0.5);
+      }
+      this.activeTetherBeam = {
+        fromX: this.px + 0.5,
+        fromY: this.py - 0.5,
+        toX: targetC + 0.5,
+        toY: targetR + 0.9,
+        kind: 'GRAPPLE',
+        life: 16,
+        maxLife: 16,
+        color: '#38BDF8',
+      };
+      this.spawnParticles(targetC + 0.5, targetR + 0.9, '#38BDF8', 8);
+      soundEngine.playClimb();
+      return true;
+    }
+
+    // 2. Safe Extraction / Repositioning of blocks at feet or below (zero self-flinging, zero free stats!)
+    const canExtractKind =
+      isSwappableKind(targetCell.kind) ||
+      (tetherTier >= 5 && targetCell.kind === 'SLAG');
+    if (
+      !canExtractKind ||
+      targetCell.kind === 'RIVET' ||
+      targetCell.kind === 'MONOLITH' ||
+      targetCell.kind === 'BEDROCK' ||
+      targetCell.kind === 'ELEVATOR_GATE'
+    ) {
+      soundEngine.playThermalDud();
+      this.addFloatingText(targetC + 0.5, targetR - 0.2, 'BLOQUE INAMOVIBLE', undefined, '#94A3B8');
+      return false;
+    }
+
+    let destR = -1;
+    let destC = -1;
+
+    if (targetR === curRow + 1 && targetC === curCol) {
+      // Extracting block directly below feet into a strictly EMPTY adjacent pocket (NEVER into player's tile!)
+      const sideA = Math.max(0, Math.min(GRID_COLS - 1, curCol + this.facing));
+      const sideB = Math.max(0, Math.min(GRID_COLS - 1, curCol - this.facing));
+      const candidates: [number, number][] = [
+        [curRow, sideA],
+        [curRow, sideB],
+        [curRow + 1, sideA],
+        [curRow + 1, sideB],
+      ];
+      for (const [cr, cc] of candidates) {
+        if (cr === curRow && cc === curCol) continue;
+        if (cc < 0 || cc >= GRID_COLS || cr < this.minPrunedRow) continue;
+        if (this.getCell(cr, cc).state === 'EMPTY') {
+          destR = cr;
+          destC = cc;
+          break;
+        }
+      }
+    } else {
+      // Distant block 1-step pull toward an EMPTY cell (NEVER into player's own tile!)
+      const stepC = targetC === curCol ? 0 : Math.sign(curCol - targetC);
+      const stepR = stepC === 0 ? Math.sign(curRow - targetR) : 0;
+      const candR = targetR + stepR;
+      const candC = targetC + stepC;
+      if (candC >= 0 && candC < GRID_COLS && candR >= this.minPrunedRow) {
+        if (!(candR === curRow && candC === curCol) && this.getCell(candR, candC).state === 'EMPTY') {
+          destR = candR;
+          destC = candC;
+        } else {
+          // If direct vector points onto player tile, extract laterally to an adjacent empty tile instead
+          for (const side of [this.facing, (this.facing * -1) as -1 | 1]) {
+            const altC = targetC + side;
+            if (altC >= 0 && altC < GRID_COLS && !(targetR === curRow && altC === curCol) && this.getCell(targetR, altC).state === 'EMPTY') {
+              destR = targetR;
+              destC = altC;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    if (destR < 0 || destC < 0) {
+      soundEngine.playThermalDud();
+      this.addFloatingText(targetC + 0.5, targetR - 0.2, 'SIN HUECO LIBRE', undefined, '#94A3B8');
+      return false;
+    }
+
+    this.tetherCooldown = this.tetherMaxCooldown;
+    const o2Cost = tetherTier >= 4 ? 1 : 2;
+    if (this.oxygen > 1) this.oxygen = Math.max(1, this.oxygen - o2Cost);
+    this.climbStamina = Math.max(0, this.climbStamina - 10);
+    this.performSwap(targetR, targetC, destR, destC, true);
+    this.setActionPose('TETHER_CAST', 12);
+    this.activeTetherBeam = {
+      fromX: this.px + 0.5,
+      fromY: this.py - 0.5,
+      toX: destC + 0.5,
+      toY: destR + 0.5,
+      kind: 'PULL',
+      life: 14,
+      maxLife: 14,
+      color: '#A3E635',
+    };
+    this.checkImmediatePlayerFall();
+    this.addFloatingText(destC + 0.5, destR - 0.2, 'EXTRAÍDO', undefined, '#A3E635');
+    return true;
   }
 
   public getSwapPair(pRow: number, pCol: number, dir: -1 | 1): { r1: number; c1: number; r2: number; c2: number } | null {
@@ -5425,7 +7475,7 @@ export class EstratoSimulation {
     return true;
   }
 
-  private performSwap(r1: number, c1: number, r2: number, c2: number): void {
+  private performSwap(r1: number, c1: number, r2: number, c2: number, silentStats = false): void {
     const cell1 = this.getCell(r1, c1);
     const cell2 = this.getCell(r2, c2);
     const stratum = this.getStratumForRow(r1);
@@ -5451,20 +7501,26 @@ export class EstratoSimulation {
 
     this.setCell(r1, c1, next1);
     this.setCell(r2, c2, next2);
+    this.clearCoyoteCrushIfAt(r1, c1);
+    this.clearCoyoteCrushIfAt(r2, c2);
 
     this.setActionPose('SWAP_CAST', 8);
+    this.activityPulseFrames = 90;
+    this.lastSwapFrame = this.frameCount;
     this.fx.spawnSwapTrail(r1, c1, r2, c2, col1, col2);
     this.fx.spawnLight((c1 + c2 + 1) * 0.5, (r1 + r2 + 1) * 0.5, 2.2, '#38BDF8', 10, 0.34);
     this.swapCooldown = this.overdriveTimer > 0 || this.hasModuleMk2('QUA_REACH') ? 0 : 2;
     soundEngine.playSwap(c1);
     soundEngine.pulseActivity(0.14);
-    this.addResonance(
-      this.hasModule('QUA_RESONANCE') ? (this.hasModuleMk2('QUA_RESONANCE') ? 4.5 : 2.6) : 1.0
-    );
-    if (this.hasModule('QUA_RESONANCE')) {
-      this.addOverdrive(this.hasModuleMk2('QUA_RESONANCE') ? 3 : 2);
+    if (!silentStats) {
+      this.addResonance(
+        this.hasModule('QUA_RESONANCE') ? (this.hasModuleMk2('QUA_RESONANCE') ? 4.5 : 2.6) : 1.0
+      );
+      if (this.hasModule('QUA_RESONANCE')) {
+        this.addOverdrive(this.hasModuleMk2('QUA_RESONANCE') ? 3 : 2);
+      }
+      this.addStyle('SWAP', 12);
     }
-    this.addStyle('SWAP', 12);
     if (this.getSynergyTier('CUANTICO') >= 2 && this.frameCount % 8 === 0) {
       for (let qr = Math.max(this.minPrunedRow, r1 - 3); qr <= r1 + 3; qr++) {
         for (let qc = 0; qc < GRID_COLS; qc++) {
@@ -5484,7 +7540,10 @@ export class EstratoSimulation {
       if (soundEngine.isOnBeat()) {
         this.metronomeOnBeatFlash = 14;
         this.lastActionOnBeat = true;
-        this.oxygen = Math.min(this.maxOxygen, this.oxygen + 0.8);
+        if (this.frameCount - this.lyraLastBeatHealFrame >= 28) {
+          this.lyraLastBeatHealFrame = this.frameCount;
+          this.oxygen = Math.min(this.maxOxygen, this.oxygen + 0.35);
+        }
         this.addStyle('BEAT', 18);
       } else {
         this.lastActionOnBeat = false;
@@ -5583,7 +7642,7 @@ export class EstratoSimulation {
     this.hitstopFrames = 4;
     this.whiteFlashFrames = 2;
     this.chromaFlashFrames = 2;
-    this.pulseCamZoom(0.06);
+    this.triggerCinematicMoment('CONTRAATAQUE PERFECTO', 'CORTE CINÉTICO', '#FACC15', 0.42, 0.06, 4, 0);
     this.addCamTrauma(0.55);
     this.camKickX = dir * 3.5;
     this.setActionPose('PARRY_SLASH', 14);
@@ -5591,6 +7650,14 @@ export class EstratoSimulation {
     this.fx.spawnLight(targetCol + 0.5, r + 0.5, 3.2, '#38BDF8', 16, 0.48);
     this.fx.applyShockwaveToParticles(targetCol + 0.5, r + 0.5, 4.2, 3.8);
     this.triggerShake(6, 8);
+    this.enemies.tryParryAroundPlayer(this.px, this.py, 2.4, dir, {
+      onEnemyKilled: (kEnt) => {
+        const spec = ENEMY_SPECS[kEnt.species];
+        this.addIsotopes(spec.isoReward);
+        this.addMaterial(spec.matDrop, 1);
+      },
+      onText: (x, y, t, s, col) => this.addFloatingText(x, y, t, s, col || '#FACC15'),
+    });
     this.addOverdrive(35);
     this.addStyle('PARRY', 75);
     soundEngine.playParry();
@@ -5678,6 +7745,18 @@ export class EstratoSimulation {
 
   private handlePlayerCrushed(): void {
     if (this.invulnTimer > 0) return;
+    const clearImpactingFallback = () => {
+      const pr = Math.floor(this.py - 0.45);
+      const pc = Math.max(0, Math.min(GRID_COLS - 1, Math.round(this.px)));
+      for (const rr of [pr - 1, pr]) {
+        const blk = this.getCell(rr, pc);
+        if (this.isLethalFallingBlock(blk)) {
+          this.setCell(rr, pc, makeEmptyCell());
+          this.fx.spawnBlockShatter(rr, pc, '#38BDF8', blk.kind || 'SOLID', 2);
+        }
+      }
+      this.recomputeClustersAndSupport();
+    };
     const armorShockwave = () => {
       if (this.getRigUpgrades().armorTier >= 3) {
         const cr = Math.max(0, this.gridRow);
@@ -5689,6 +7768,7 @@ export class EstratoSimulation {
     if (this.anvilShieldAvailable) {
       this.anvilShieldAvailable = false;
       this.invulnTimer = 45;
+      clearImpactingFallback();
       armorShockwave();
       this.addFloatingText(this.px + 0.5, this.py - 1, 'BLINDAJE YUNQUE', 'IMPACTO ABSORBIDO', '#F59E0B');
       soundEngine.playParry();
@@ -5697,6 +7777,7 @@ export class EstratoSimulation {
     if (this.kineticShields > 0) {
       this.kineticShields--;
       this.invulnTimer = 45;
+      clearImpactingFallback();
       armorShockwave();
       this.addFloatingText(this.px + 0.5, this.py - 1, 'ESCUDO CINÉTICO', 'IMPACTO ABSORBIDO', '#38BDF8');
       soundEngine.playParry();
@@ -5845,21 +7926,32 @@ export class EstratoSimulation {
             );
           }
           if (cell.wobbleTimer >= cell.wobbleMax) {
+            const phys = this.getBlockMaterialPhysics(cell.kind);
             cell.state = 'FALLING';
             cell.fallOffset = 0;
             cell.fallDistance = 0;
-            cell.fallSpeed = 4.5 * ddaSpeed; // accelerates realistically under gravity
+            cell.fallSpeed = phys.initSpeed * ddaSpeed;
+            // Cohesively detach unsupported blocks stacked directly above in the same column!
+            for (let ur = r - 1; ur >= startR; ur--) {
+              const upCell = this.getCell(ur, c);
+              if (upCell.state !== 'WOBBLE') break;
+              upCell.state = 'FALLING';
+              upCell.fallOffset = 0;
+              upCell.fallDistance = 0;
+              upCell.fallSpeed = cell.fallSpeed;
+            }
           }
         }
       }
     }
 
-    // 4. Update FALLING blocks with real gravitational acceleration (bottom-to-top cascade)
+    // 4. Update FALLING blocks with cohesive multi-block & material-based gravitational physics
     const hyperMult = this.hasOvercharge('OC_HYPER_GRAV') ? 1.5 : 1;
-    const maxFallSpd = (slamHeld ? FALL_SPEED_SLAM : FALL_SPEED_NORMAL) * hyperMult * (1 + (this.dynamicDescentSpeedMult - 1) * 0.48);
-    const blockGravity = (slamHeld ? 160 : 62) * hyperMult * this.dynamicDescentSpeedMult;
+    const baseMaxFall = (slamHeld ? FALL_SPEED_SLAM : FALL_SPEED_NORMAL) * hyperMult * (1 + (this.dynamicDescentSpeedMult - 1) * 0.48);
+    const baseGravity = (slamHeld ? 190 : 96) * hyperMult * this.dynamicDescentSpeedMult;
     const pRow = Math.floor(this.py - 0.45);
     const pCol = Math.round(this.px);
+    const playerTop = this.py - 0.86;
 
     let anyLanded = false;
     for (let r = endR; r >= startR; r--) {
@@ -5876,8 +7968,15 @@ export class EstratoSimulation {
           this.coyoteCrushCellPos.r === r &&
           this.coyoteCrushCellPos.c === c
         ) {
-          cell.fallOffset = 0.65;
-          continue;
+          if (pRow > r + 1 || Math.abs(this.px - c) >= 0.38 || this.py - 0.08 < r || !this.isLethalFallingBlock(cell)) {
+            this.coyoteCrushTimer = 0;
+            this.coyoteCrushCellPos = null;
+            cell.crushWarnFrames = 0;
+          } else {
+            cell.fallOffset = Math.min(Math.max(0.36, cell.fallOffset || 0.55), Math.max(0.36, playerTop - r));
+            cell.crushWarnFrames = this.coyoteCrushTimer;
+            continue;
+          }
         }
 
         // Check if Ember ignites falling block
@@ -5887,59 +7986,89 @@ export class EstratoSimulation {
           cell.state = 'IGNITING';
           cell.fallOffset = 0;
           cell.fallDistance = 0;
+          cell.crushWarnFrames = 0;
           cell.chainLevel = this.hasModuleMk2('PYRO_EMBER') ? 2 : 1;
           cell.fuseMax = IGNITE_FUSE_FRAMES[0];
           cell.fuseTimer = cell.fuseMax;
           continue;
         }
 
-        // Player Coyote Crush collision check!
-        if (c === pCol && r === pRow - 1 && cell.fallOffset > 0.35 && this.coyoteCrushTimer === 0 && this.invulnTimer === 0) {
-          if (cell.kind !== 'OXYGEN') {
-            if (
-              this.overheadGuardTimer > 0 &&
-              cell.kind !== 'RIVET' &&
-              cell.kind !== 'MONOLITH' &&
-              cell.kind !== 'BREACH_SEAL' &&
-              cell.kind !== 'BIFURCATION_SEAL'
-            ) {
-              this.overheadGuardTimer = 0;
-              const o2Cost = this.overdriveTimer > 0 ? 0 : this.hasModule('BAL_OVERHEAD_BREAKER') ? 3 : 6;
-              if (o2Cost > 0) this.oxygen = Math.max(0, this.oxygen - o2Cost);
-              this.shatterOverheadBlock(r, c, false);
-              continue;
-            }
-            this.coyoteCrushTimer = this.getEffectiveParryFrames();
-            this.coyoteCrushCellPos = { r, c };
-            soundEngine.playParryTension();
+        // Player Coyote Crush collision check (strict physical overhead contact; halts advancement same frame!)
+        if (
+          c === pCol &&
+          Math.abs(this.px - c) < 0.4 &&
+          r === pRow - 1 &&
+          cell.fallOffset > 0.35 &&
+          this.coyoteCrushTimer === 0 &&
+          this.invulnTimer === 0 &&
+          this.getCell(r + 1, c).state === 'EMPTY' &&
+          this.isLethalFallingBlock(cell)
+        ) {
+          if (
+            this.overheadGuardTimer > 0 &&
+            cell.kind !== 'RIVET' &&
+            cell.kind !== 'MONOLITH' &&
+            cell.kind !== 'BEDROCK' &&
+            cell.kind !== 'BREACH_SEAL' &&
+            cell.kind !== 'BIFURCATION_SEAL'
+          ) {
+            this.overheadGuardTimer = 0;
+            const o2Cost = this.overdriveTimer > 0 ? 0 : this.hasModule('BAL_OVERHEAD_BREAKER') ? 3 : 6;
+            if (o2Cost > 0) this.oxygen = Math.max(0, this.oxygen - o2Cost);
+            this.shatterOverheadBlock(r, c, false);
+            continue;
           }
+          this.coyoteCrushTimer = this.getEffectiveParryFrames();
+          this.coyoteCrushCellPos = { r, c };
+          cell.crushWarnFrames = this.coyoteCrushTimer;
+          soundEngine.playParryTension();
+          continue;
         }
 
-        // Real gravity acceleration per falling block (Porous Sponge floats slowly)
-        cell.fallSpeed = Math.min(maxFallSpd, (cell.fallSpeed ?? 5) + blockGravity * DT);
-        const fallRate = (cell.kind === 'POROUS_SPONGE' ? 0.52 : 1) * cell.fallSpeed * DT;
+        // Material-specific real gravitational acceleration
+        const phys = this.getBlockMaterialPhysics(cell.kind);
+        const maxFallSpd = baseMaxFall * phys.maxFallMult;
+        const blockGravity = baseGravity * phys.gravMult;
+        cell.fallSpeed = Math.min(maxFallSpd, (cell.fallSpeed ?? phys.initSpeed) + blockGravity * DT);
+        const fallRate = cell.fallSpeed * DT;
 
         const below = this.getCell(r + 1, c);
         const blockedByGuardian = this.activeGuardian && r + 1 >= this.activeGuardian.arenaRow;
 
         if (below.state === 'EMPTY' && !blockedByGuardian) {
           cell.fallOffset += fallRate;
-          while (cell.fallOffset >= 1) {
-            const nextR = r + 1;
+          let curRowIdx = r;
+          let stepsMoved = 0;
+          while (cell.fallOffset >= 1 && stepsMoved < 2) {
+            const nextR = curRowIdx + 1;
             const targetBelow = this.getCell(nextR, c);
             if (targetBelow.state === 'EMPTY' && !(this.activeGuardian && nextR >= this.activeGuardian.arenaRow)) {
               cell.fallOffset -= 1;
               cell.fallDistance += 1;
               const movedCell: Cell = { ...cell };
               this.setCell(nextR, c, movedCell);
-              this.setCell(r, c, makeEmptyCell());
+              this.setCell(curRowIdx, c, makeEmptyCell());
+
+              if (this.coyoteCrushCellPos && this.coyoteCrushCellPos.r === curRowIdx && this.coyoteCrushCellPos.c === c) {
+                this.coyoteCrushCellPos.r = nextR;
+              }
+              curRowIdx = nextR;
+              stepsMoved++;
 
               // Check direct head impact after moving down
-              if (c === pCol && nextR === pRow && movedCell.kind !== 'OXYGEN' && this.coyoteCrushTimer === 0 && this.invulnTimer === 0) {
+              if (
+                c === pCol &&
+                Math.abs(this.px - c) < 0.4 &&
+                nextR === pRow &&
+                this.isLethalFallingBlock(movedCell) &&
+                this.coyoteCrushTimer === 0 &&
+                this.invulnTimer === 0
+              ) {
                 if (
                   this.overheadGuardTimer > 0 &&
                   movedCell.kind !== 'RIVET' &&
                   movedCell.kind !== 'MONOLITH' &&
+                  movedCell.kind !== 'BEDROCK' &&
                   movedCell.kind !== 'BREACH_SEAL' &&
                   movedCell.kind !== 'BIFURCATION_SEAL'
                 ) {
@@ -5951,28 +8080,44 @@ export class EstratoSimulation {
                 }
                 this.coyoteCrushTimer = this.getEffectiveParryFrames();
                 this.coyoteCrushCellPos = { r: nextR, c };
+                movedCell.crushWarnFrames = this.coyoteCrushTimer;
                 soundEngine.playParryTension();
+                break;
               }
+            } else if (targetBelow.state === 'FALLING' && !(this.activeGuardian && nextR >= this.activeGuardian.arenaRow)) {
+              const curCellRef = this.getCell(curRowIdx, c);
+              curCellRef.fallOffset = Math.min(0.96, targetBelow.fallOffset);
+              curCellRef.fallSpeed = Math.min(curCellRef.fallSpeed || phys.initSpeed, targetBelow.fallSpeed || phys.initSpeed);
               break;
             } else {
-              cell.fallOffset = 0;
-              if (cell.fallDistance >= 1) {
-                this.spawnParticles(c + 0.5, r + 1, '#A1A1AA', 4);
-                if (cell.fallDistance >= 3) this.triggerShake(2.2, 4);
+              const curCellRef = this.getCell(curRowIdx, c);
+              curCellRef.fallOffset = 0;
+              curCellRef.crushWarnFrames = 0;
+              if (curCellRef.fallDistance >= 1) {
+                this.spawnParticles(c + 0.5, curRowIdx + 1, '#A1A1AA', 4);
+                if (curCellRef.fallDistance >= 3) this.triggerShake(2.2, 4);
               }
-              cell.fallSpeed = 0;
-              this.onFallingBlockImpact(r, c, cell, nextR, c, targetBelow, slamHeld);
+              curCellRef.fallSpeed = 0;
+              this.clearCoyoteCrushIfAt(curRowIdx, c);
+              this.clearCoyoteCrushIfAt(nextR, c);
+              this.onFallingBlockImpact(curRowIdx, c, curCellRef, nextR, c, targetBelow, slamHeld);
               anyLanded = true;
               break;
             }
           }
+        } else if (below.state === 'FALLING' && !blockedByGuardian) {
+          cell.fallSpeed = Math.min(cell.fallSpeed, below.fallSpeed || phys.initSpeed);
+          cell.fallOffset = Math.min(0.96, Math.min(cell.fallOffset + fallRate, below.fallOffset));
         } else {
           cell.fallOffset = 0;
+          cell.crushWarnFrames = 0;
           if (cell.fallDistance >= 1) {
             this.spawnParticles(c + 0.5, r + 1, '#A1A1AA', 4);
             if (cell.fallDistance >= 3) this.triggerShake(2.2, 4);
           }
           cell.fallSpeed = 0;
+          this.clearCoyoteCrushIfAt(r, c);
+          this.clearCoyoteCrushIfAt(r + 1, c);
           this.onFallingBlockImpact(r, c, cell, r + 1, c, below, slamHeld);
           anyLanded = true;
         }
@@ -6042,6 +8187,12 @@ export class EstratoSimulation {
         const cell = row[c];
         if (cell.state === 'IGNITING') {
           cell.fuseTimer--;
+          cell.meltProgress = Math.min(1, 1 - Math.max(0, cell.fuseTimer) / Math.max(1, cell.fuseMax || 1));
+          if (this.frameCount % 3 === 0) {
+            const stratumMelt = this.getStratumForRow(r);
+            const mCol = cell.color >= 0 ? stratumMelt.blockColors[cell.color] : '#FB923C';
+            this.fx.spawnMeltDrip(r, c, mCol);
+          }
           if (cell.fuseTimer <= 0) {
             cell.state = 'DETONATING';
             cell.detonateTimer = DETONATING_FRAMES;
@@ -6064,6 +8215,37 @@ export class EstratoSimulation {
     }
   }
 
+  private crushObjectByFallingBlock(
+    r: number,
+    c: number,
+    falling: Cell,
+    belowR: number,
+    belowC: number,
+    title: string,
+    subtext: string | undefined,
+    burstColor: string
+  ): void {
+    this.setCell(belowR, belowC, makeEmptyCell());
+    this.spawnParticles(belowC + 0.5, belowR + 0.5, burstColor, 10);
+    this.addFloatingText(belowC + 0.5, belowR, title, subtext, '#EF4444');
+    const crushedAdvance: Cell = {
+      ...falling,
+      fallOffset: 0,
+      fallDistance: falling.fallDistance + 1,
+    };
+    this.setCell(r, c, makeEmptyCell());
+    const underCrushed = this.getCell(belowR + 1, belowC);
+    const blockedUnder = Boolean(this.activeGuardian && belowR + 1 >= this.activeGuardian.arenaRow);
+    if (underCrushed.state === 'EMPTY' && !blockedUnder) {
+      crushedAdvance.state = 'FALLING';
+    } else {
+      crushedAdvance.state = 'SOLID';
+      crushedAdvance.fallDistance = 0;
+      crushedAdvance.wobbleTimer = 0;
+    }
+    this.setCell(belowR, belowC, crushedAdvance);
+  }
+
   private onFallingBlockImpact(
     r: number,
     c: number,
@@ -6073,28 +8255,44 @@ export class EstratoSimulation {
     below: Cell,
     slamHeld: boolean
   ): void {
-    // 1. O2 capsule crushed by falling block!
-    if (below.kind === 'OXYGEN' && falling.kind !== 'OXYGEN' && !this.hasModuleMk2('QUA_TELE')) {
-      this.setCell(belowR, belowC, makeEmptyCell());
-      this.spawnParticles(belowC + 0.5, belowR + 0.5, '#38BDF8', 10);
-      this.addFloatingText(belowC + 0.5, belowR, 'O₂ DESTRUIDA', undefined, '#EF4444');
-      const crushedAdvance: Cell = {
-        ...falling,
-        fallOffset: 0,
-        fallDistance: falling.fallDistance + 1,
-      };
-      this.setCell(r, c, makeEmptyCell());
-      const underCrushed = this.getCell(belowR + 1, belowC);
-      const blockedUnder = Boolean(this.activeGuardian && belowR + 1 >= this.activeGuardian.arenaRow);
-      if (underCrushed.state === 'EMPTY' && !blockedUnder) {
-        crushedAdvance.state = 'FALLING';
-      } else {
-        crushedAdvance.state = 'SOLID';
-        crushedAdvance.fallDistance = 0;
-        crushedAdvance.wobbleTimer = 0;
+    const canCrushFragile = falling.kind !== 'OXYGEN' && falling.kind !== 'EXTRACTION_TUBE';
+
+    // 1. Fragile world objects / capsules crushed by falling block are completely wiped (no collectible remnants)
+    if (canCrushFragile) {
+      if (below.kind === 'OXYGEN' && !this.hasModuleMk2('QUA_TELE')) {
+        this.crushObjectByFallingBlock(r, c, falling, belowR, belowC, 'O₂ DESTRUIDA', undefined, '#38BDF8');
+        return;
       }
-      this.setCell(belowR, belowC, crushedAdvance);
-      return;
+      if (below.kind === 'EXTRACTION_TUBE') {
+        this.crushObjectByFallingBlock(r, c, falling, belowR, belowC, 'TUBO DESTRUIDO', undefined, '#A3E635');
+        return;
+      }
+      if (below.kind === 'TREASURE_CACHE') {
+        this.crushObjectByFallingBlock(r, c, falling, belowR, belowC, 'COFRE DESTRUIDO', undefined, '#FACC15');
+        return;
+      }
+      if (below.kind === 'ARTIFACT_POD') {
+        this.crushObjectByFallingBlock(r, c, falling, belowR, belowC, 'ARTEFACTO DESTRUIDO', undefined, '#FDE047');
+        return;
+      }
+      if (below.kind === 'GHOST_ECHO') {
+        this.crushObjectByFallingBlock(r, c, falling, belowR, belowC, 'ECO DESTRUIDO', undefined, '#E5E7EB');
+        return;
+      }
+      if (below.kind === 'BOUNCE_PAD') {
+        soundEngine.playSteamHiss(belowC);
+        this.fx.spawnCellularBurst(belowC + 0.5, belowR + 0.5, 'STEAM', '#BAE6FD', 10, 0.1);
+        this.crushObjectByFallingBlock(r, c, falling, belowR, belowC, 'VÁLVULA DESTRUIDA', undefined, '#BAE6FD');
+        return;
+      }
+      if (below.kind === 'BIO_SPORE') {
+        this.recordMineralStats('BIO_SPORE', belowR);
+        this.acidPuddles.push({ r: belowR, c: belowC, timer: 240, maxTimer: 240 });
+        soundEngine.playAcidMelt(belowC);
+        this.fx.spawnCellularBurst(belowC + 0.5, belowR + 0.5, 'ACID', '#4ADE80', 16, 0.14);
+        this.crushObjectByFallingBlock(r, c, falling, belowR, belowC, 'ESPORA DESTRUIDA', 'BILIS CORROSIVA 4s', '#4ADE80');
+        return;
+      }
     }
 
     // 2. Martillo de Vacío (BAL_HAMMER): Slam + fell 3+ rows drills block underneath
@@ -6120,25 +8318,6 @@ export class EstratoSimulation {
       return;
     }
 
-    // 2b. Falling block landing on Válvula Geotérmica (BOUNCE_PAD) purges the valve cleanly in 1 vent!
-    if (below.kind === 'BOUNCE_PAD' && falling.kind !== 'OXYGEN') {
-      this.setCell(belowR, belowC, makeEmptyCell());
-      soundEngine.playSteamHiss(belowC);
-      this.fx.spawnCellularBurst(belowC + 0.5, belowR + 0.5, 'STEAM', '#BAE6FD', 10, 0.1);
-      const movedAfterValve: Cell = {
-        ...falling,
-        fallOffset: 0,
-        fallDistance: 0,
-      };
-      this.setCell(r, c, makeEmptyCell());
-      const underValve = this.getCell(belowR + 1, belowC);
-      const blockedUnder = Boolean(this.activeGuardian && belowR + 1 >= this.activeGuardian.arenaRow);
-      movedAfterValve.state = underValve.state === 'EMPTY' && !blockedUnder ? 'FALLING' : 'SOLID';
-      if (movedAfterValve.state === 'SOLID') movedAfterValve.wobbleTimer = 0;
-      this.setCell(belowR, belowC, movedAfterValve);
-      return;
-    }
-
     // 2b-bis. PYRITE_CHARGE detonates in a cross blast when crushed or after falling onto floor!
     if (
       (below.kind === 'PYRITE_CHARGE' && falling.kind !== 'OXYGEN') ||
@@ -6151,33 +8330,16 @@ export class EstratoSimulation {
       return;
     }
 
-    // 2b-ter. BIO_SPORE crushed by a falling block ruptures into a corrosive acid puddle!
-    if (below.kind === 'BIO_SPORE' && falling.kind !== 'OXYGEN') {
-      this.setCell(belowR, belowC, makeEmptyCell());
-      this.recordMineralStats('BIO_SPORE', belowR);
-      this.acidPuddles.push({ r: belowR, c: belowC, timer: 240, maxTimer: 240 });
-      soundEngine.playAcidMelt(belowC);
-      this.fx.spawnCellularBurst(belowC + 0.5, belowR + 0.5, 'ACID', '#4ADE80', 16, 0.14);
-      this.addFloatingText(belowC + 0.5, belowR - 0.1, 'NÓDULO APLASTADO!', 'BILIS CORROSIVA 4s', '#4ADE80');
-      const movedAfterSpore: Cell = {
-        ...falling,
-        fallOffset: 0,
-        fallDistance: falling.fallDistance + 1,
-      };
-      this.setCell(r, c, makeEmptyCell());
-      const underSpore = this.getCell(belowR + 1, belowC);
-      const blockedUnder = Boolean(this.activeGuardian && belowR + 1 >= this.activeGuardian.arenaRow);
-      movedAfterSpore.state = underSpore.state === 'EMPTY' && !blockedUnder ? 'FALLING' : 'SOLID';
-      if (movedAfterSpore.state === 'SOLID') movedAfterSpore.wobbleTimer = 0;
-      this.setCell(belowR, belowC, movedAfterSpore);
-      return;
-    }
-
-    // 2c. GRAVEL Avalanche diagonal slide when landing on solid block
+    // 2c. GRAVEL Avalanche diagonal slide when landing on solid block (never slide into player body!)
     if (falling.kind === 'GRAVEL') {
+      const pRowG = Math.floor(this.py - 0.45);
+      const pColG = Math.round(this.px);
       const firstDir = (r + c) % 2 === 0 ? 1 : -1;
       for (const dir of [firstDir, -firstDir] as const) {
         const sc = c + dir;
+        if (sc === pColG && (r === pRowG || r + 1 === pRowG) && Math.abs(this.px - sc) < 0.65) {
+          continue;
+        }
         if (
           sc >= 0 &&
           sc < GRID_COLS &&
@@ -6247,6 +8409,37 @@ export class EstratoSimulation {
         this.triggerThermalDud(r, c, falling, belowR, belowC);
         return;
       }
+    }
+
+    // Material-based dynamic impacts (Heavy crush, Viscous fluid splash, Brittle crystal shatter)
+    const fPhys = this.getBlockMaterialPhysics(falling.kind);
+    if (
+      fPhys.crushPower >= 2 &&
+      falling.fallDistance >= 2 &&
+      (below.kind === 'CRYSTAL' || below.kind === 'POROUS_SPONGE' || below.kind === 'BIO_SPORE') &&
+      below.state !== 'EMPTY'
+    ) {
+      const belowKind = below.kind;
+      this.setCell(belowR, belowC, makeEmptyCell());
+      this.spawnParticles(belowC + 0.5, belowR + 0.5, belowKind === 'CRYSTAL' ? '#67E8F9' : '#A3E635', 10);
+      this.emitDestruction(belowR, belowC, '#CBD5E1', 25, belowKind);
+      falling.state = 'FALLING';
+      falling.fallSpeed = Math.max(fPhys.initSpeed, (falling.fallSpeed || fPhys.initSpeed) * 0.85);
+      return;
+    }
+
+    if (falling.fallDistance >= 2 && (falling.kind === 'MAGMA_NODE' || falling.kind === 'ACID_VAT')) {
+      const spillKind = falling.kind === 'MAGMA_NODE' ? F_LAVA : F_ACID;
+      this.fluids.emitSplash(c + 0.5, r + 0.85, spillKind, 10);
+    }
+
+    if (falling.kind === 'CRYSTAL' && falling.fallDistance >= 3) {
+      this.setCell(r, c, makeEmptyCell());
+      this.recordMineralStats('CRYSTAL', r);
+      this.addMaterial('cuarzo', 1);
+      this.spawnParticles(c + 0.5, r + 0.5, '#67E8F9', 12);
+      this.emitDestruction(r, c, '#67E8F9', 35, 'CRYSTAL');
+      return;
     }
 
     if (falling.fallDistance >= 1) {
@@ -6441,6 +8634,7 @@ export class EstratoSimulation {
 
     // Clear group cells & emit combo destruction events
     for (const [gr, gc] of group) {
+      this.clearCoyoteCrushIfAt(gr, gc);
       const grpKind = this.getCell(gr, gc).kind || 'SOLID';
       this.setCell(gr, gc, makeEmptyCell());
       this.spawnParticles(gc + 0.5, gr + 0.5, colHex, 9);
@@ -6523,6 +8717,14 @@ export class EstratoSimulation {
     // Apply blast wave around every cell in group
     if (blastRadius > 0) {
       for (const [gr, gc] of group) {
+        this.enemies.applyChainBlast(gr, gc, Math.max(1.8, blastRadius + 0.8), chain, {
+          onEnemyKilled: (killedEnt) => {
+            const spec = ENEMY_SPECS[killedEnt.species];
+            this.addIsotopes(spec.isoReward);
+            this.addMaterial(spec.matDrop, 1);
+            this.spawnParticles(killedEnt.x, killedEnt.y - 0.5, spec.accentColor, 14);
+          },
+        });
         if (chain >= 3 || this.hasModule('PYRO_NOVA')) {
           this.triggerBlastArea(gr, gc, blastRadius, destroyRivets, baseColor);
         } else {
@@ -6537,6 +8739,20 @@ export class EstratoSimulation {
           }
         }
       }
+    } else {
+      for (const [gr, gc] of group) {
+        this.enemies.applyChainBlast(gr, gc, 1.5, chain, {
+          onEnemyKilled: (killedEnt) => {
+            const spec = ENEMY_SPECS[killedEnt.species];
+            this.addIsotopes(spec.isoReward);
+            this.addMaterial(spec.matDrop, 1);
+            this.spawnParticles(killedEnt.x, killedEnt.y - 0.5, spec.accentColor, 12);
+          },
+        });
+      }
+    }
+    if (chain >= 4) {
+      this.triggerCinematicMoment(`CADENA ×${chain}`, 'COLAPSO ARMÓNICO', '#FACC15', 0.48, 0.06, 3, 28);
     }
 
     // Overcharge: Inverse Gravity (lifts blocks above 3 rows!)
@@ -6728,7 +8944,8 @@ export class EstratoSimulation {
     if (c < 0 || c >= GRID_COLS || r < 0) return;
     const cell = this.getCell(r, c);
     if (cell.state === 'EMPTY') return;
-    if (cell.kind === 'BREACH_SEAL' || cell.kind === 'BIFURCATION_SEAL' || cell.kind === 'OXYGEN') return;
+    this.clearCoyoteCrushIfAt(r, c);
+    if (cell.kind === 'BREACH_SEAL' || cell.kind === 'BIFURCATION_SEAL' || cell.kind === 'OXYGEN' || cell.kind === 'ELEVATOR_GATE') return;
 
     if (cell.kind === 'MONOLITH') {
       if (blastColor >= 0 && cell.monolithColor === blastColor) {
@@ -6753,6 +8970,18 @@ export class EstratoSimulation {
     }
 
     if (cell.kind === 'RIVET' && !destroyRivets) return;
+    if (cell.kind === 'BEDROCK') {
+      if (!cell.maxHp) cell.maxHp = 14;
+      cell.hp -= destroyRivets ? 7 : 4;
+      cell.hitFlash = 5;
+      this.spawnParticles(c + 0.5, r + 0.5, '#94A3B8', 8);
+      if (cell.hp <= 0) {
+        this.setCell(r, c, makeEmptyCell());
+        this.addMaterial('titanio', 2);
+        this.emitDestruction(r, c, '#CBD5E1', 110, 'BEDROCK');
+      }
+      return;
+    }
     if (cell.kind === 'SLAG') {
       this.breakSlag(r, c);
       return;
@@ -6942,10 +9171,12 @@ export class EstratoSimulation {
       if (cell.state === 'EMPTY' || cell.state === 'FALLING') return false;
       if (
         cell.kind === 'RIVET' ||
+        cell.kind === 'BEDROCK' ||
         cell.kind === 'SUPPORT_BEAM' ||
         cell.kind === 'MONOLITH' ||
         cell.kind === 'BREACH_SEAL' ||
         cell.kind === 'BIFURCATION_SEAL' ||
+        cell.kind === 'ELEVATOR_GATE' ||
         cell.state === 'IGNITING' ||
         cell.state === 'SWAPPING'
       ) {
@@ -6967,10 +9198,12 @@ export class EstratoSimulation {
           if (cell.clusterId === 0 || supportedClusters.has(cell.clusterId)) continue;
           if (
             cell.kind === 'RIVET' ||
+            cell.kind === 'BEDROCK' ||
             cell.kind === 'SUPPORT_BEAM' ||
             cell.kind === 'MONOLITH' ||
             cell.kind === 'BREACH_SEAL' ||
             cell.kind === 'BIFURCATION_SEAL' ||
+            cell.kind === 'ELEVATOR_GATE' ||
             cell.state === 'IGNITING' ||
             cell.state === 'SWAPPING' ||
             r >= endR
@@ -7009,14 +9242,21 @@ export class EstratoSimulation {
           }
         } else {
           if (cell.state === 'SOLID') {
-            if (cell.kind === 'GRAVEL') {
+            const phys = this.getBlockMaterialPhysics(cell.kind);
+            const below = this.getCell(r + 1, c);
+            if (phys.wobbleMult <= 0) {
               cell.state = 'FALLING';
               cell.fallOffset = 0;
               cell.fallDistance = 0;
-              cell.fallSpeed = 6.5;
+              cell.fallSpeed = phys.initSpeed;
+            } else if (below.state === 'FALLING') {
+              cell.state = 'FALLING';
+              cell.fallOffset = 0;
+              cell.fallDistance = 0;
+              cell.fallSpeed = below.fallSpeed ?? phys.initSpeed;
             } else {
               cell.state = 'WOBBLE';
-              cell.wobbleMax = this.getCurrentWobbleFrames(r);
+              cell.wobbleMax = Math.max(10, Math.round(this.getCurrentWobbleFrames(r) * phys.wobbleMult));
               cell.wobbleTimer = 0;
             }
           }
@@ -7038,17 +9278,26 @@ export class EstratoSimulation {
         if (cell.state !== 'SOLID') continue;
         const isSticky = isColoredClusterKind(cell.kind);
         if (isSticky) continue;
-        if (cell.kind === 'RIVET' || cell.kind === 'SUPPORT_BEAM' || cell.kind === 'MONOLITH' || cell.kind === 'BREACH_SEAL' || cell.kind === 'BIFURCATION_SEAL') continue;
+        if (
+          cell.kind === 'RIVET' ||
+          cell.kind === 'BEDROCK' ||
+          cell.kind === 'SUPPORT_BEAM' ||
+          cell.kind === 'MONOLITH' ||
+          cell.kind === 'BREACH_SEAL' ||
+          cell.kind === 'BIFURCATION_SEAL' ||
+          cell.kind === 'ELEVATOR_GATE'
+        ) continue;
         const below = this.getCell(r + 1, c);
         if (below.state === 'EMPTY' || below.state === 'FALLING') {
-          if (cell.kind === 'GRAVEL') {
+          const phys = this.getBlockMaterialPhysics(cell.kind);
+          if (phys.wobbleMult <= 0 || below.state === 'FALLING') {
             cell.state = 'FALLING';
             cell.fallOffset = 0;
             cell.fallDistance = 0;
-            cell.fallSpeed = 6.5;
+            cell.fallSpeed = below.state === 'FALLING' ? (below.fallSpeed ?? phys.initSpeed) : phys.initSpeed;
           } else {
             cell.state = 'WOBBLE';
-            cell.wobbleMax = this.getCurrentWobbleFrames(r);
+            cell.wobbleMax = Math.max(10, Math.round(this.getCurrentWobbleFrames(r) * phys.wobbleMult));
             cell.wobbleTimer = 0;
           }
         }
@@ -7175,6 +9424,11 @@ export class EstratoSimulation {
             }
             soundEngine.playIgnite(newChain);
             this.addOverdrive(8 * newChain + prisms.length * 10);
+            if (this.frameCount - this.lastSwapFrame <= 18 && this.tutorialStep === 0) {
+              this.addIsotopes(4, true);
+              this.addStyle('SWAP_PUZZLE', 25);
+              this.addFloatingText(c + 0.5, r - 0.6, 'PERMUTA TÁCTICA! +4 ISO', undefined, '#C084FC');
+            }
             if (prisms.length > 0) {
               this.addFloatingText(c + 0.5, r - 0.3, `PRISMA ×${newChain}!`, 'PUENTE CROMÁTICO', '#F472B6');
             }
@@ -7200,11 +9454,19 @@ export class EstratoSimulation {
     }
 
     const stratum = this.getStratumForRow(this.depthMeters);
-    let drainPerSec = stratum.oxygenDrain * Math.max(0.7, 1 - this.getRigUpgrades().tankTier * 0.05);
+    let drainPerSec = stratum.oxygenDrain * Math.max(0.75, 1 - this.getRigUpgrades().tankTier * 0.04);
+    const warmupMult =
+      this.config.mode === 'CAMPAIGN' && this.depthMeters < 80
+        ? 0.86 + (this.depthMeters / 80) * 0.14
+        : 1;
+    drainPerSec *= warmupMult;
     if (this.hasRelic('REL_CRYO_VALVE')) drainPerSec *= 0.85;
     if (this.hasOvercharge('OC_GOLD_FEVER')) drainPerSec *= 1.25;
     if (this.activeMutators.includes('LOW_O2_DRAIN')) drainPerSec *= 0.72;
     if (this.config.ascension >= 4) drainPerSec *= 1.15;
+    if (this.activeHazard?.type === 'COMPACTION_WAVE' && this.activeHazard.warningTimer === 0) {
+      drainPerSec *= 1.24;
+    }
 
     // Stratum III Conductor adjacency doubles drain!
     const pRow = Math.floor(this.py - 0.01);
@@ -7411,21 +9673,21 @@ export class EstratoSimulation {
       this.addFloatingText(this.px + 0.5, this.py - 1.2, `+${gained} ISO`, undefined, '#FBBF24');
     }
 
-    // Track Stratum Codex discovery & Biome Transition milestones (every 500m or biome shift)
+    // Track Stratum Codex discovery & Biome Transition milestones
     const stratum = this.getStratumForRow(curRow);
-    const milestoneStep = Math.floor(curRow / 500) * 500;
-    if (stratum.id !== this.currentStratumId || (milestoneStep >= 500 && milestoneStep > this.lastBiomeMilestoneRow)) {
+    if (stratum.id !== this.currentStratumId) {
       this.currentStratumId = stratum.id;
-      if (milestoneStep >= 500) this.lastBiomeMilestoneRow = milestoneStep;
+      this.lastBiomeMilestoneRow = curRow;
       this.discoveredCodex.add(`STRATUM_${stratum.id}`);
-      if (curRow >= 500 || stratum.id >= 2) this.unlockLoreFragment('LORE_05_CRISTAL');
-      if (curRow >= 1000 || stratum.id >= 3) this.unlockLoreFragment('LORE_07_CONDUCTOR');
-      if (curRow >= 1500 || stratum.id >= 4) this.unlockLoreFragment('LORE_08_PRESION');
-      if (curRow >= 2000 || stratum.id >= 5) this.unlockLoreFragment('LORE_09_FASE');
-      if (curRow >= 2500 || stratum.id >= 6) this.unlockLoreFragment('LORE_10_ALABASTRO');
+      if (stratum.id >= 2) this.unlockLoreFragment('LORE_05_CRISTAL');
+      if (stratum.id >= 3) this.unlockLoreFragment('LORE_07_CONDUCTOR');
+      if (stratum.id >= 4) this.unlockLoreFragment('LORE_08_PRESION');
+      if (stratum.id >= 5) this.unlockLoreFragment('LORE_09_FASE');
+      if (stratum.id >= 6) this.unlockLoreFragment('LORE_10_ALABASTRO');
+      if (stratum.id >= 8) this.unlockLoreFragment('LORE_35_CAMARA_CERO');
       this.lastBiomeTransition = {
         id: ++this.biomeTransitionSeq,
-        milestoneDepth: milestoneStep > 0 ? milestoneStep : curRow,
+        milestoneDepth: stratum.depthStart || curRow,
         stratumId: stratum.id,
         name: stratum.name,
         subtitle: stratum.subtitle,
@@ -7440,14 +9702,32 @@ export class EstratoSimulation {
         4.5,
         Math.max(2, curRow - 1.5),
         `BIOMA ${stratum.name.toUpperCase()}`,
-        `${stratum.subtitle.toUpperCase()} · ${milestoneStep || curRow}m`,
+        `${stratum.subtitle.toUpperCase()} · ${stratum.depthStart}m`,
         stratum.blockColors[0] || '#FACC15'
       );
+      if (this.config.mode === 'CAMPAIGN' && stratum.id >= 2 && !this.enteredStrataCinematics.has(stratum.id)) {
+        this.enteredStrataCinematics.add(stratum.id);
+        this.enqueueCinematic({
+          id: `CINE_STRATUM_${stratum.id}_${this.config.seed}`,
+          kind: 'STRATUM_THRESHOLD',
+          title: stratum.name.toUpperCase(),
+          subtitle: stratum.subtitle,
+          lines: [
+            `Cota ${curRow}m alcanzada. Presión litostática y composición térmica alteradas.`,
+            `${stratum.subtitle}. Ajusta tu cadencia y reserva oxígeno para este horizonte.`,
+          ],
+          accentColor: stratum.blockColors[0] || '#38BDF8',
+          depth: curRow,
+          stratumId: stratum.id,
+          chassisId: this.config.chassis,
+        });
+      }
     }
 
     if (curRow >= 400) this.unlockLoreFragment('LORE_28_REYES_MEMO');
     if (curRow >= 1600) this.unlockLoreFragment('LORE_31_CORO_PACTO');
-    if (curRow >= 2500) this.unlockLoreFragment('LORE_32_DIRECTOR_OMEGA');
+    if (curRow >= 3200) this.unlockLoreFragment('LORE_32_DIRECTOR_OMEGA');
+    if (curRow >= 350 || this.config.reconstructedFromElevator) this.unlockLoreFragment('LORE_34_BIOIMPRESION');
 
     // Campaign Depth Storytelling beats
     if (this.config.mode === 'CAMPAIGN' && !this.pendingStory) {
@@ -7474,8 +9754,8 @@ export class EstratoSimulation {
       }
     }
 
-    // Stratum VII Horizons Peak Victory (3,510m fallback after Chronolith)
-    if (this.inStratum6 && this.depthMeters >= 3510 && this.defeatedGuardians.has(3500)) {
+    // Stratum VIII Cámara Cero Peak Victory (5,010m fallback after Chronolith)
+    if (this.depthMeters >= 5010 && this.defeatedGuardians.has(5000)) {
       this.triggerVictory(true);
       return;
     }
@@ -7486,7 +9766,7 @@ export class EstratoSimulation {
       this.nextSeismicSealRow += 100;
     }
 
-    // 2. Breach Chamber activation when approaching odd 250m
+    // 2. Breach Chamber activation when approaching Breach row
     if (
       (this.config.mode === 'CAMPAIGN' || this.config.mode === 'ENDLESS') &&
       !this.activeBreach &&
@@ -7496,24 +9776,24 @@ export class EstratoSimulation {
       this.rollBreachOptions(this.nextBreachRow);
     }
 
-    // 3. Bifurcation activation at 515m / 1515m
+    // 3. Bifurcation activation at 615m / 1915m
     if (
       this.config.mode === 'CAMPAIGN' &&
       !this.activeBifurcation &&
-      (this.nextBifurcationRow === 515 || this.nextBifurcationRow === 1515) &&
+      (this.nextBifurcationRow === 615 || this.nextBifurcationRow === 1915) &&
       curRow >= this.nextBifurcationRow - 6 &&
       curRow <= this.nextBifurcationRow
     ) {
       this.createBifurcationOffer(this.nextBifurcationRow);
     }
 
-    // 4. Guardian Triggers (Campaign 500..3500m, or Boss Rush Trial 120..600m)
+    // 4. Guardian Triggers (Campaign 600..5000m, or Boss Rush Trial 120..600m)
     if (!this.activeGuardian) {
-      const bossRows =
+      const bossRows: readonly number[] =
         this.config.mode === 'TRIAL' && this.config.trialId === 'BOSS_RUSH'
           ? [120, 240, 360, 480, 600]
           : this.config.mode === 'CAMPAIGN'
-            ? [500, 1000, 1500, 2000, 2500, 3500]
+            ? CAMPAIGN_BOSS_ROWS
             : [];
       for (const gRow of bossRows) {
         if (!this.defeatedGuardians.has(gRow) && curRow >= gRow - 10 && curRow < gRow) {
@@ -7538,6 +9818,7 @@ export class EstratoSimulation {
         ex.kind !== 'MONOLITH' &&
         ex.kind !== 'BREACH_SEAL' &&
         ex.kind !== 'BIFURCATION_SEAL' &&
+        ex.kind !== 'ELEVATOR_GATE' &&
         ex.kind !== 'ARTIFACT_POD' &&
         ex.kind !== 'TREASURE_CACHE'
       );
@@ -7546,9 +9827,9 @@ export class EstratoSimulation {
     if (
       (this.config.mode === 'CAMPAIGN' || this.config.mode === 'ENDLESS') &&
       curRow >= 45 &&
-      this.oxygen <= 24 &&
+      this.oxygen <= 16 &&
       this.directorLowO2Cooldown <= 0 &&
-      this.directorMercyDropsUsed < 4
+      this.directorMercyDropsUsed < 2
     ) {
       this.directorMode = 'MERCY_DROP';
       this.directorLowO2Cooldown = 1800;
@@ -7719,10 +10000,11 @@ export class EstratoSimulation {
       );
     }
 
-    // Open chosen 3-column gate, lock the other two
+    // Open chosen crystal breach gate across 13 cols (0-3, 4-8, 9-12), lock the other two
     const sealRow = this.activeBreach.yRow;
     for (let c = 0; c < GRID_COLS; c++) {
-      if (Math.floor(c / 3) === optionIdx) {
+      const gateIdx = c < 4 ? 0 : c <= 8 ? 1 : 2;
+      if (gateIdx === optionIdx) {
         this.setCell(sealRow, c, makeEmptyCell());
       } else {
         const lock = makeEmptyCell();
@@ -7735,7 +10017,12 @@ export class EstratoSimulation {
 
     this.activeBreach.resolved = true;
     this.activeBreach = null;
-    this.nextBreachRow += 500;
+    if (this.config.mode === 'CAMPAIGN') {
+      const nextCampaignBreach = CAMPAIGN_BREACH_ROWS.find((rowIdx) => rowIdx > sealRow);
+      this.nextBreachRow = nextCampaignBreach ?? 99999;
+    } else {
+      this.nextBreachRow += 500;
+    }
     soundEngine.playSeismicSeal();
     for (const syn of this.getArchetypeSynergies()) {
       const key = `${syn.archetype}_${syn.tier}`;
@@ -7743,7 +10030,7 @@ export class EstratoSimulation {
         this.notifiedSynergies.add(key);
         soundEngine.playSynergyActivate();
         this.addStyle('SYNERGY', 60 * syn.tier);
-        this.fx.addFloatingText(4.5, sealRow - 2.2, `★ ${syn.label.toUpperCase()}`, syn.desc, '#A3E635', 1.15);
+        this.fx.addFloatingText(CENTER_COL + 0.5, sealRow - 2.2, `★ ${syn.label.toUpperCase()}`, syn.desc, '#A3E635', 1.15);
       }
     }
     this.recomputeClustersAndSupport();
@@ -7770,7 +10057,7 @@ export class EstratoSimulation {
     this.activeMutators = [mut];
     if (mut === 'HEAVY_SLAG') {
       this.oxygen = Math.min(this.maxOxygen, this.oxygen + 15);
-      this.addFloatingText(4.5, this.activeBifurcation.yRow - 2, '+15% O₂ · VETA PIROCLÁSTICA', undefined, '#FACC15');
+      this.addFloatingText(CENTER_COL + 0.5, this.activeBifurcation.yRow - 2, '+15% O₂ · VETA PIROCLÁSTICA', undefined, '#FACC15');
     }
     if (side === 'RIGHT' && this.activeBifurcation.yRow >= 1000) {
       this.rerollsRemaining++;
@@ -7778,7 +10065,7 @@ export class EstratoSimulation {
 
     const r = this.activeBifurcation.yRow;
     for (let c = 0; c < GRID_COLS; c++) {
-      if ((side === 'LEFT' && c < 4) || (side === 'RIGHT' && c > 4)) {
+      if ((side === 'LEFT' && c < CENTER_COL) || (side === 'RIGHT' && c > CENTER_COL)) {
         this.setCell(r, c, makeEmptyCell());
       } else {
         const lock = makeEmptyCell();
@@ -7791,8 +10078,8 @@ export class EstratoSimulation {
 
     this.activeBifurcation.resolved = true;
     this.activeBifurcation = null;
-    this.nextBifurcationRow = r < 1000 ? 1515 : 99999;
-    this.addFloatingText(4.5, r - 1, `RUTA: ${title}`, undefined, '#FBBF24');
+    this.nextBifurcationRow = r < 1000 ? 1915 : 99999;
+    this.addFloatingText(CENTER_COL + 0.5, r - 1, `RUTA: ${title}`, undefined, '#FBBF24');
     soundEngine.playSeismicSeal();
     this.recomputeClustersAndSupport();
   }
@@ -7810,15 +10097,15 @@ export class EstratoSimulation {
             : arenaRow === 480
               ? 'PENDULUM'
               : 'ARCHITECT'
-      : arenaRow === 500
+      : arenaRow === 600
         ? 'WARDEN'
-        : arenaRow === 1000
+        : arenaRow === 1250 || arenaRow === 4450
           ? 'LOOM'
-          : arenaRow === 1500
+          : arenaRow === 1900
             ? 'FORGE'
-            : arenaRow === 2000
+            : arenaRow === 2550
               ? 'PENDULUM'
-              : arenaRow === 2500
+              : arenaRow === 3200
                 ? 'ARCHITECT'
                 : 'CHRONOLITH';
 
@@ -7832,12 +10119,12 @@ export class EstratoSimulation {
         arenaRow,
         timerFrames: 0,
         actionCooldown: 200,
-        pendulumCol: 4,
+        pendulumCol: CENTER_COL,
         pendulumDir: 1,
         loomAnchors: [
-          { row: arenaRow - 3, col: 1, hp: 1 },
-          { row: arenaRow - 5, col: 7, hp: 1 },
-          { row: arenaRow - 2, col: 4, hp: 1 },
+          { row: arenaRow - 3, col: 2, hp: 1 },
+          { row: arenaRow - 5, col: GRID_COLS - 3, hp: 1 },
+          { row: arenaRow - 2, col: CENTER_COL, hp: 1 },
         ],
         laserWarningRow: null,
         laserWarningTimer: 0,
@@ -7847,24 +10134,25 @@ export class EstratoSimulation {
         attackCols: [],
         attackWarnTimer: 0,
       };
-      this.addFloatingText(4.5, arenaRow - 5, 'GUARDIÁN: CENTINELA DE CUARZO', 'ROMPE SUS 3 NÚCLEOS O DETONA ×2+', '#38BDF8');
+      this.addFloatingText(CENTER_COL + 0.5, arenaRow - 5, 'GUARDIÁN: CENTINELA DE CUARZO', 'ROMPE SUS 3 NÚCLEOS O DETONA ×2+', '#38BDF8');
       this.tryTriggerStoryByEvent('WARDEN_INTRO');
     } else if (role === 'LOOM') {
+      const isMk2 = arenaRow === 4450;
       this.discoveredCodex.add('GUARDIAN_LOOM');
       this.activeGuardian = {
         id: 'LOOM',
-        name: 'EL TELAR',
-        hp: 3,
-        maxHp: 3,
+        name: isMk2 ? 'ECO DEL TELAR · MK-II' : 'EL TELAR',
+        hp: isMk2 ? 5 : 3,
+        maxHp: isMk2 ? 5 : 3,
         arenaRow,
         timerFrames: 0,
-        actionCooldown: 240,
-        pendulumCol: 4,
+        actionCooldown: isMk2 ? 190 : 240,
+        pendulumCol: CENTER_COL,
         pendulumDir: 1,
         loomAnchors: [
-          { row: arenaRow - 4, col: 0, hp: 1 },
-          { row: arenaRow - 6, col: 8, hp: 1 },
-          { row: arenaRow - 2, col: 4, hp: 1 },
+          { row: arenaRow - 4, col: 1, hp: 1 },
+          { row: arenaRow - 6, col: GRID_COLS - 2, hp: 1 },
+          { row: arenaRow - 2, col: CENTER_COL, hp: 1 },
         ],
         laserWarningRow: null,
         laserWarningTimer: 0,
@@ -7874,8 +10162,16 @@ export class EstratoSimulation {
         attackCols: [],
         attackWarnTimer: 0,
       };
-      this.addFloatingText(4.5, arenaRow - 5, 'GUARDIÁN: EL TELAR', 'DETONA ×2+ JUNTO A LOS 3 ANCLAJES', '#F59E0B');
-      this.tryTriggerStoryByEvent('LOOM_INTRO');
+      this.addFloatingText(
+        CENTER_COL + 0.5,
+        arenaRow - 5,
+        isMk2 ? 'ECO DEL TELAR · MK-II' : 'GUARDIÁN: EL TELAR',
+        'DETONA ×2+ JUNTO A LOS 3 ANCLAJES',
+        '#F59E0B'
+      );
+      if (!isMk2) {
+        this.tryTriggerStoryByEvent('LOOM_INTRO');
+      }
     } else if (role === 'FORGE') {
       this.discoveredCodex.add('GUARDIAN_FORGE');
       this.activeGuardian = {
@@ -7886,7 +10182,7 @@ export class EstratoSimulation {
         arenaRow,
         timerFrames: 0,
         actionCooldown: 220,
-        pendulumCol: 4,
+        pendulumCol: CENTER_COL,
         pendulumDir: 1,
         loomAnchors: [],
         laserWarningRow: null,
@@ -7897,7 +10193,7 @@ export class EstratoSimulation {
         attackCols: [],
         attackWarnTimer: 0,
       };
-      this.addFloatingText(4.5, arenaRow - 5, 'GUARDIÁN: LA FRAGUA GEMELA', 'DETONA CADENAS ×2+ ENTRE LOS PISTONES', '#F97316');
+      this.addFloatingText(CENTER_COL + 0.5, arenaRow - 5, 'GUARDIÁN: LA FRAGUA GEMELA', 'DETONA CADENAS ×2+ ENTRE LOS PISTONES', '#F97316');
       this.tryTriggerStoryByEvent('FORGE_INTRO');
     } else if (role === 'PENDULUM') {
       this.discoveredCodex.add('GUARDIAN_PENDULUM');
@@ -7909,7 +10205,7 @@ export class EstratoSimulation {
         arenaRow,
         timerFrames: 0,
         actionCooldown: 180,
-        pendulumCol: 4,
+        pendulumCol: CENTER_COL,
         pendulumDir: 1,
         loomAnchors: [],
         laserWarningRow: null,
@@ -7920,7 +10216,7 @@ export class EstratoSimulation {
         attackCols: [],
         attackWarnTimer: 0,
       };
-      this.addFloatingText(4.5, arenaRow - 5, 'GUARDIÁN: EL PÉNDULO', 'DAÑA CON CORTES CINÉTICOS O ×3+', '#E11D48');
+      this.addFloatingText(CENTER_COL + 0.5, arenaRow - 5, 'GUARDIÁN: EL PÉNDULO', 'DAÑA CON CORTES CINÉTICOS O ×3+', '#E11D48');
       this.tryTriggerStoryByEvent('PENDULUM_INTRO');
     } else if (role === 'ARCHITECT') {
       this.discoveredCodex.add('GUARDIAN_SEAL');
@@ -7932,7 +10228,7 @@ export class EstratoSimulation {
         arenaRow,
         timerFrames: 0,
         actionCooldown: 200,
-        pendulumCol: 4,
+        pendulumCol: CENTER_COL,
         pendulumDir: 1,
         loomAnchors: [],
         laserWarningRow: null,
@@ -7943,24 +10239,24 @@ export class EstratoSimulation {
         attackCols: [],
         attackWarnTimer: 0,
       };
-      this.addFloatingText(4.5, arenaRow - 5, 'EL SELLO DEL ARQUITECTO', 'DETONA ×2+ BAJO EL TECHO DESCENDENTE', '#FFFFFF');
+      this.addFloatingText(CENTER_COL + 0.5, arenaRow - 5, 'EL SELLO DEL ARQUITECTO', 'DETONA ×2+ BAJO EL TECHO DESCENDENTE', '#FFFFFF');
       this.tryTriggerStoryByEvent('ARCHITECT_INTRO');
     } else {
       this.discoveredCodex.add('GUARDIAN_CHRONOLITH');
       this.activeGuardian = {
         id: 'CHRONOLITH',
-        name: 'EL CRONOLITO',
-        hp: 6,
-        maxHp: 6,
+        name: 'EL CRONOLITO ABSOLUTO',
+        hp: 7,
+        maxHp: 7,
         arenaRow,
         timerFrames: 0,
-        actionCooldown: 180,
-        pendulumCol: 4,
+        actionCooldown: 165,
+        pendulumCol: CENTER_COL,
         pendulumDir: 1,
         loomAnchors: [
-          { row: arenaRow - 3, col: 1, hp: 1 },
-          { row: arenaRow - 3, col: 7, hp: 1 },
-          { row: arenaRow - 6, col: 4, hp: 1 },
+          { row: arenaRow - 3, col: 2, hp: 1 },
+          { row: arenaRow - 3, col: GRID_COLS - 3, hp: 1 },
+          { row: arenaRow - 6, col: CENTER_COL, hp: 1 },
         ],
         laserWarningRow: null,
         laserWarningTimer: 0,
@@ -7970,8 +10266,27 @@ export class EstratoSimulation {
         attackCols: [],
         attackWarnTimer: 0,
       };
-      this.addFloatingText(4.5, arenaRow - 5, 'JEFE FINAL: EL CRONOLITO', 'DETONA LOS 6 PILARES DE RESONANCIA', '#F472B6');
+      this.addFloatingText(CENTER_COL + 0.5, arenaRow - 5, 'JEFE FINAL: EL CRONOLITO ABSOLUTO', 'DETONA LOS 7 PILARES DE RESONANCIA', '#F472B6');
       this.tryTriggerStoryByEvent('CHRONOLITH_INTRO');
+    }
+    if (this.config.mode === 'CAMPAIGN' && this.activeGuardian) {
+      const isFinal = this.activeGuardian.id === 'CHRONOLITH';
+      this.enqueueCinematic({
+        id: `CINE_BOSS_${arenaRow}_${this.config.seed}`,
+        kind: isFinal ? 'FINAL_CHRONOLITH' : 'BOSS_CONFRONTATION',
+        title: this.activeGuardian.name,
+        subtitle: `SELLO DE CONTENCIÓN · ${arenaRow}m`,
+        lines: [
+          isFinal
+            ? 'Núcleo primario del Cronolito al descubierto en Cámara Cero. Toda la red sísmica converge aquí.'
+            : `Entidad Guardiana detectada bloqueando la cota ${arenaRow}m.`,
+          'Fractura sus anclajes con cadenas ×2+ o golpes cinéticos para abrir el descenso.',
+        ],
+        accentColor: isFinal ? '#F472B6' : '#F43F5E',
+        depth: arenaRow,
+        bossId: this.activeGuardian.id,
+        chassisId: this.config.chassis,
+      });
     }
     soundEngine.playSeismicSeal();
   }
@@ -7993,7 +10308,7 @@ export class EstratoSimulation {
         const dropR = Math.max(this.minPrunedRow + 1, g.arenaRow - 8);
         soundEngine.playBossAttack();
         this.addCamTrauma(0.32);
-        this.fx.applyImpulseToCables(4.5, dropR + 2, 5.0, 2.5);
+        this.fx.applyImpulseToCables(CENTER_COL + 0.5, dropR + 2, 5.0, 2.5);
         for (const ac of g.attackCols) {
           if (ac < 0 || ac >= GRID_COLS) continue;
           const proj = makeEmptyCell();
@@ -8088,7 +10403,7 @@ export class EstratoSimulation {
         g.laserWarningRow = g.arenaRow - this.rng.int(2, 4);
         g.laserWarningTimer = 60;
         if (isP2) {
-          g.attackCols = [1, 7];
+          g.attackCols = [2, GRID_COLS - 3];
           g.attackWarnTimer = 60;
         }
       }
@@ -8121,7 +10436,7 @@ export class EstratoSimulation {
       }
       if (g.actionCooldown <= 0) {
         g.actionCooldown = isP2 ? 180 : 250;
-        g.attackCols = isP2 ? [1, 4, 7] : [2, 6];
+        g.attackCols = isP2 ? [2, CENTER_COL, GRID_COLS - 3] : [3, GRID_COLS - 4];
         g.attackWarnTimer = 65;
       }
     }
@@ -8183,10 +10498,10 @@ export class EstratoSimulation {
       if (bossId === 'ARCHITECT') {
         if (this.hasSingularityLance || this.deepDescentUnlocked) {
           this.inStratum6 = true;
-          this.stratum6CeilingRow = Math.max(2492, arenaRow - 12);
+          this.stratum6CeilingRow = Math.max(3192, arenaRow - 12);
           this.discoveredCodex.add('STRATUM_6');
           this.tryTriggerStoryByEvent('ARCHITECT_DEFEAT');
-          this.addFloatingText(4.5, 2496, 'FRACTURA DEL FONDO ABIERTA', 'RUMBO AL CRONOLITO (3.500m)', '#FACC15');
+          this.addFloatingText(CENTER_COL + 0.5, 3196, 'FRACTURA DEL FONDO ABIERTA', 'RUMBO A CÁMARA CERO (5.000m)', '#FACC15');
         } else {
           this.tryTriggerStoryByEvent('ARCHITECT_DEFEAT');
           if (!this.pendingStory) {
@@ -8195,10 +10510,15 @@ export class EstratoSimulation {
         }
       } else {
         if (bossId === 'WARDEN') this.tryTriggerStoryByEvent('WARDEN_DEFEAT');
-        else if (bossId === 'LOOM') this.tryTriggerStoryByEvent('LOOM_DEFEAT');
+        else if (bossId === 'LOOM' && arenaRow === 4450) {
+          this.addMaterial('alabastro', 4);
+          this.addFloatingText(CENTER_COL + 0.5, arenaRow - 2, 'ECO SELLADO · RUMBO A 5.000M', '+4 ALABASTRO · +1 NÚCLEO', '#A3E635');
+        } else if (bossId === 'LOOM') this.tryTriggerStoryByEvent('LOOM_DEFEAT');
         else if (bossId === 'FORGE') this.tryTriggerStoryByEvent('FORGE_DEFEAT');
         else if (bossId === 'PENDULUM') this.tryTriggerStoryByEvent('PENDULUM_DEFEAT');
-        this.addFloatingText(4.5, arenaRow - 2, 'GUARDIÁN DERROTADO!', '+1 NÚCLEO · +MATERIALES', '#A3E635');
+        if (!(bossId === 'LOOM' && arenaRow === 4450)) {
+          this.addFloatingText(CENTER_COL + 0.5, arenaRow - 2, 'GUARDIÁN DERROTADO!', '+1 NÚCLEO · +MATERIALES', '#A3E635');
+        }
       }
       soundEngine.playSeismicSeal();
     }
@@ -8211,8 +10531,8 @@ export class EstratoSimulation {
     soundEngine.playDeath();
     soundEngine.setLowOxygen(false);
 
-    // Black box saves 60% of unbanked isotopes + 100% banked
-    const saved = this.isotopesBanked + Math.floor(this.isotopes * 0.6);
+    // Black box saves 50% of unbanked isotopes + 100% banked in elevators
+    const saved = this.isotopesBanked + Math.floor(this.isotopes * 0.5);
     const xpEarned = Math.max(
       20,
       this.maxDepthReached * 2 + this.maxChain * 25 + this.parries * 45 + this.slagDestroyed * 12
@@ -8235,6 +10555,8 @@ export class EstratoSimulation {
       mineralStats: { ...this.runMineralStats },
       discoveredLore: Array.from(this.discoveredLore),
       materialsEarned: { ...this.materialsEarned },
+      materialsBanked: { ...this.bankedMaterials },
+      elevatorsBuilt: [...this.builtElevatorsInRun],
       trialId: this.config.trialId,
       bossesDefeated: this.bossesDefeated,
       geodesBroken: this.geodesBroken,
@@ -8250,6 +10572,9 @@ export class EstratoSimulation {
       fallImpacts: this.fallImpacts,
       discoveredArtifacts: [...this.discoveredArtifacts],
       resonanceUsed: this.resonanceUsed,
+      enemiesKilled: this.enemies.totalKills,
+      enemiesCrushed: this.enemies.totalCrushes,
+      enemyStats: { ...this.enemies.runStats },
       seed: this.config.seed,
       mode: this.config.mode,
       chassis: this.config.chassis,
@@ -8299,6 +10624,8 @@ export class EstratoSimulation {
       mineralStats: { ...this.runMineralStats },
       discoveredLore: Array.from(this.discoveredLore),
       materialsEarned: { ...this.materialsEarned },
+      materialsBanked: { ...this.bankedMaterials },
+      elevatorsBuilt: [...this.builtElevatorsInRun],
       trialId: this.config.trialId,
       bossesDefeated: this.bossesDefeated,
       geodesBroken: this.geodesBroken,
@@ -8314,6 +10641,9 @@ export class EstratoSimulation {
       fallImpacts: this.fallImpacts,
       discoveredArtifacts: [...this.discoveredArtifacts],
       resonanceUsed: this.resonanceUsed,
+      enemiesKilled: this.enemies.totalKills,
+      enemiesCrushed: this.enemies.totalCrushes,
+      enemyStats: { ...this.enemies.runStats },
       seed: this.config.seed,
       mode: this.config.mode,
       chassis: this.config.chassis,
@@ -8369,6 +10699,7 @@ export class EstratoSimulation {
       isDashing: this.actionPose === 'DASH',
       frameCount: this.frameCount,
       chassis: this.config.chassis,
+      cosmetics: this.getEquippedCosmetics(),
       magnetBonus: this.getChassisDef().magnetBonus ?? 0,
       onCollectIsotope: (amount, ox, oy) => {
         this.isotopes += amount;

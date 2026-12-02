@@ -1,12 +1,17 @@
 import { useEffect, useState } from 'react';
-import { ArchiveSave, ChassisId, CrtMode, GameMode, KeyBindings, RunSummary, ScreenView, TrialId, VisualSettings } from './types/game';
+import { ArchiveSave, ChassisId, CrtMode, GameMode, KeyBindings, MaterialBag, RunSummary, ScreenView, TrialId, VisualSettings } from './types/game';
 import { generateRandomSeedCode, getDailySeedCode } from './engine/rng';
 import {
   applyRunResultToArchive,
+  canAffordBodyReconstruction,
   loadArchive,
   loadVisualSettings,
+  markCinematicSeen,
+  payBodyReconstruction,
+  recordBuiltElevator,
   saveArchive,
   saveVisualSettings,
+  selectOperatorChassis,
 } from './storage/archive';
 import { loadKeyBindings, saveKeyBindings } from './storage/controls';
 import { soundEngine } from './engine/audio';
@@ -25,6 +30,7 @@ export default function App() {
   const [isDaily, setIsDaily] = useState(false);
   const [ascension, setAscension] = useState(1);
   const [startDepth, setStartDepth] = useState(0);
+  const [reconstructedFromElevator, setReconstructedFromElevator] = useState(false);
   const [trialId, setTrialId] = useState<TrialId>('GRAVEL_AVALANCHE');
   const [runCounter, setRunCounter] = useState(0);
   const [soundEnabled, setSoundEnabled] = useState(true);
@@ -83,14 +89,40 @@ export default function App() {
     }
   };
 
+  const launchCampaignAtDepth = (requestedDepth: number, latestArchive: ArchiveSave = archive) => {
+    soundEngine.init();
+    if (requestedDepth > 0 && (latestArchive.unlockedElevators || []).includes(requestedDepth)) {
+      const paid = payBodyReconstruction(latestArchive, requestedDepth);
+      if (paid) {
+        setArchive(paid);
+        setStartDepth(requestedDepth);
+        setReconstructedFromElevator(true);
+        setRunCounter((c) => c + 1);
+        setScreen('PLAYING');
+        return;
+      }
+    }
+    setStartDepth(0);
+    setReconstructedFromElevator(false);
+    setRunCounter((c) => c + 1);
+    setScreen('PLAYING');
+  };
+
   const handleStartGame = () => {
     soundEngine.init();
-    setRunCounter((c) => c + 1);
     if (mode === 'DUEL') {
+      setReconstructedFromElevator(false);
+      setRunCounter((c) => c + 1);
       setScreen('DUEL');
-    } else {
-      setScreen('PLAYING');
+      return;
     }
+    if (mode === 'CAMPAIGN') {
+      launchCampaignAtDepth(startDepth, archive);
+      return;
+    }
+    setReconstructedFromElevator(false);
+    setRunCounter((c) => c + 1);
+    setScreen('PLAYING');
   };
 
   const handleFinishRun = (summary: RunSummary, discoveredCodex: string[]): string[] => {
@@ -138,6 +170,7 @@ export default function App() {
         chassis={archive.selectedChassis}
         ascension={ascension}
         startDepth={mode === 'CAMPAIGN' ? startDepth : 0}
+        reconstructedFromElevator={mode === 'CAMPAIGN' && startDepth > 0 && reconstructedFromElevator}
         trialId={mode === 'TRIAL' ? trialId : undefined}
         skipSeenDialogues={archive.skipSeenDialogues}
         enableTutorial={tutorialEnabled}
@@ -151,12 +184,34 @@ export default function App() {
         soundEnabled={soundEnabled}
         onToggleSound={toggleSound}
         onFinishRun={handleFinishRun}
+        onElevatorBuilt={(depth, archiveIsoSpent, archiveMatSpent, isCorporateFunded) => {
+          setArchive((prev) => {
+            const next = recordBuiltElevator(prev, depth, archiveIsoSpent, archiveMatSpent, isCorporateFunded);
+            saveArchive(next);
+            return next;
+          });
+        }}
+        onCinematicSeen={(id) => {
+          setArchive((prev) => {
+            const next = markCinematicSeen(prev, id);
+            saveArchive(next);
+            return next;
+          });
+        }}
+        onContinueFromElevator={(depth) => launchCampaignAtDepth(depth, archive)}
         onExitToTitle={() => setScreen('TITLE')}
         onGoToArchive={() => {
           setArchiveInitialTab('SHOP');
           setScreen('ARCHIVE');
         }}
-        onRestartRun={() => setRunCounter((c) => c + 1)}
+        onRestartRun={() => {
+          if (mode === 'CAMPAIGN') {
+            launchCampaignAtDepth(startDepth, archive);
+          } else {
+            setReconstructedFromElevator(false);
+            setRunCounter((c) => c + 1);
+          }
+        }}
       />
     );
   }
@@ -185,11 +240,9 @@ export default function App() {
         onBack={() => setScreen('TITLE')}
         onLaunchRun={handleStartGame}
         onLaunchChapter={(depth) => {
+          if (depth > 0 && !canAffordBodyReconstruction(archive, depth)) return;
           setMode('CAMPAIGN');
-          setStartDepth(depth);
-          setRunCounter((c) => c + 1);
-          soundEngine.init();
-          setScreen('PLAYING');
+          launchCampaignAtDepth(depth, archive);
         }}
       />
     );
@@ -228,10 +281,7 @@ export default function App() {
       keyBindings={keyBindings}
       onUpdateKeyBindings={updateKeyBindings}
       onSelectChassis={(id: ChassisId) => {
-        if (!archive.unlockedChassis.includes(id)) return;
-        const next = { ...archive, selectedChassis: id };
-        saveArchive(next);
-        setArchive(next);
+        setArchive(selectOperatorChassis(archive, id));
       }}
       onStartGame={handleStartGame}
       onOpenArchive={() => {
