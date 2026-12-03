@@ -1,5 +1,11 @@
-import React from 'react';
-import { MoveVertical, Settings, Volume2, X } from 'lucide-react';
+import React, { useState } from 'react';
+import { MoveVertical, Settings, Sparkles, Volume2, X } from 'lucide-react';
+import {
+  GeminiAiConfig,
+  loadGeminiConfig,
+  saveGeminiConfig,
+  testGeminiConnection,
+} from '../../../src/services/geminiAi';
 import { soundEngine } from '../../../src/engine/audio';
 import {
   clampCameraAnchorY,
@@ -27,6 +33,14 @@ export const MobileControlsSheet: React.FC<MobileControlsSheetProps> = ({
 }) => {
   const touchMode: TouchControlMode = visualSettings.touchControlMode === 'HYBRID' ? 'HYBRID' : 'GESTURES';
   const swipeDownDrill = visualSettings.swipeDownDrill !== false;
+  const [geminiCfg, setGeminiCfg] = useState<GeminiAiConfig>(() => loadGeminiConfig());
+  const [geminiStatus, setGeminiStatus] = useState<string | null>(null);
+  const [geminiTesting, setGeminiTesting] = useState(false);
+
+  const updateGemini = (patch: Partial<GeminiAiConfig>) => {
+    setGeminiCfg(saveGeminiConfig(patch));
+    setGeminiStatus(null);
+  };
 
   const setTouchMode = (mode: TouchControlMode) => {
     soundEngine.init();
@@ -394,6 +408,80 @@ export const MobileControlsSheet: React.FC<MobileControlsSheetProps> = ({
                 INTRO AL INICIAR: {visualSettings.skipIntro ? 'OFF' : 'ON'}
               </button>
             </div>
+          </div>
+
+          {/* Optional Gemini AI Layer */}
+          <div className="pixel-panel p-3.5 space-y-2.5 bg-[#101117] border-[#7C3AED]/50">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 font-pixel text-[10px] text-[#C084FC]">
+                <Sparkles className="w-3.5 h-3.5" />
+                IA GEMINI (OPCIONAL)
+              </div>
+              <button
+                type="button"
+                onClick={() => updateGemini({ enabled: !geminiCfg.enabled })}
+                className={`pixel-btn px-2 py-1 font-pixel text-[8px] ${
+                  geminiCfg.enabled ? 'border-[#A3E635] text-[#A3E635]' : 'text-[#71717A]'
+                }`}
+              >
+                {geminiCfg.enabled ? 'ACTIVA' : 'OFF'}
+              </button>
+            </div>
+            <p className="font-mono text-[10px] text-[#A1A1AA]">
+              Solo local en tu móvil. Sin clave o red funciona 100% offline.
+            </p>
+            <div className="flex gap-1.5">
+              <input
+                type="password"
+                value={geminiCfg.apiKey}
+                onChange={(e) => updateGemini({ apiKey: e.target.value })}
+                placeholder="API Key Gemini (AIza...)"
+                className="w-full px-2 py-1.5 bg-[#09090B] border border-[#2B2D38] text-[11px] font-mono text-white outline-none"
+              />
+              {geminiCfg.apiKey && (
+                <button
+                  type="button"
+                  onClick={() => updateGemini({ apiKey: '', enabled: false })}
+                  className="pixel-btn px-2 py-1 font-pixel text-[8px] text-[#F43F5E] shrink-0"
+                >
+                  BORRAR
+                </button>
+              )}
+            </div>
+            <input
+              type="text"
+              value={geminiCfg.proxyUrl}
+              onChange={(e) => updateGemini({ proxyUrl: e.target.value })}
+              placeholder="Proxy opcional (ej: https://.../api/gemini)"
+              className="w-full px-2 py-1.5 bg-[#09090B] border border-[#2B2D38] text-[11px] font-mono text-white outline-none"
+            />
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  updateGemini({
+                    model: geminiCfg.model === 'gemini-2.5-flash' ? 'gemini-2.5-flash-lite' : 'gemini-2.5-flash',
+                  })
+                }
+                className="pixel-btn px-2 py-1 font-pixel text-[8px] text-[#38BDF8]"
+              >
+                {geminiCfg.model}
+              </button>
+              <button
+                type="button"
+                disabled={geminiTesting}
+                onClick={async () => {
+                  setGeminiTesting(true);
+                  const res = await testGeminiConnection(geminiCfg);
+                  setGeminiStatus(res.message);
+                  setGeminiTesting(false);
+                }}
+                className="pixel-btn px-2.5 py-1 border border-[#C084FC] font-pixel text-[8px] text-[#C084FC] disabled:opacity-50"
+              >
+                {geminiTesting ? 'PROBANDO...' : 'PROBAR'}
+              </button>
+            </div>
+            {geminiStatus && <div className="font-mono text-[10px] text-[#E4E4E7]">{geminiStatus}</div>}
           </div>
         </div>
 

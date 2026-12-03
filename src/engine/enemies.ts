@@ -148,17 +148,19 @@ export class EnemyManager {
     getCell: (r: number, c: number) => Cell
   ): void {
     if (row < 36 || this.entities.length >= MAX_ACTIVE_ENEMIES) return;
-    // Balanced pacing: one enemy spawn check per several open/grotto/chamber rows
+    // Balanced pacing that sharpens noticeably from 150m+
+    const depthBoost = row >= 150 ? 1.4 : 1;
     const baseChance =
-      archetype === 'ABYSSAL_GROTTO' || archetype === 'TECTONIC_FISSURE' || archetype === 'COMPACTION_CHAMBER'
+      (archetype === 'ABYSSAL_GROTTO' || archetype === 'TECTONIC_FISSURE' || archetype === 'COMPACTION_CHAMBER'
         ? 0.24
         : archetype === 'OPEN_CAVERN' || archetype === 'MINING_HALL'
           ? 0.19
-          : 0.08;
+          : 0.08) * depthBoost;
     if (rng.next() > baseChance) return;
 
-    // Avoid clustering within 5 rows of another enemy
-    if (this.entities.some((e) => Math.abs(e.y - row) < 5)) return;
+    // Avoid clustering within 4-5 rows of another enemy
+    const minRowGap = row >= 150 ? 4 : 5;
+    if (this.entities.some((e) => Math.abs(e.y - row) < minRowGap)) return;
 
     const candidates: number[] = [];
     for (let c = 1; c < GRID_COLS - 1; c++) {

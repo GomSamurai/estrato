@@ -40,7 +40,13 @@ import { ELEVATOR_STATIONS, getReconstructionCost } from '../data/elevators';
 import { SPEAKER_PROFILES } from '../data/story';
 import { BifurcationOffer, BreachOffer, EstratoSimulation, InputState } from '../engine/simulation';
 import { formatActionKeys, formatKeyCode, isActionHeld, isCodeBoundToAction } from '../storage/controls';
-import { getOperatorProfile } from '../storage/archive';
+import { getBestDepth, getOperatorProfile } from '../storage/archive';
+import {
+  generatePostRunDebrief,
+  generateStratumVoiceTransmission,
+  isGeminiActive,
+  PostRunDebrief,
+} from '../services/geminiAi';
 import { getArtifactIconSprite, getCharacterPortraitSprite, getMaterialIconSprite } from '../engine/pixelArt';
 import { getPlayerScreenPos, renderSimulation, screenPointToGridCell } from '../engine/renderer';
 import { soundEngine } from '../engine/audio';
@@ -351,6 +357,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     active: false,
   });
   const [summary, setSummary] = useState<RunSummary | null>(null);
+  const [debrief, setDebrief] = useState<PostRunDebrief | null>(null);
   const [storyRevealChars, setStoryRevealChars] = useState(999);
   const [portraitFrame, setPortraitFrame] = useState(0);
   const storyRevealDoneRef = useRef(true);
@@ -671,6 +678,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     pausedRef.current = false;
     setPaused(false);
     setSummary(null);
+    setDebrief(null);
     lastBiomeIdRef.current = 0;
     lastDrillIdRef.current = 0;
     if (biomeTimeoutRef.current !== null) {
@@ -826,6 +834,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     let accumulator = 0;
     let hudFrameCounter = 0;
     let finishedProcessed = false;
+    const aiMilestonesHit = new Set<number>();
 
     const pollGamepad = (): {
       left: boolean;
@@ -922,8 +931,40 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           if (sim.finished && sim.summary && !finishedProcessed) {
             finishedProcessed = true;
             const unlocks = onFinishRun(sim.summary, Array.from(sim.discoveredCodex));
-            setSummary({ ...sim.summary, newUnlocks: unlocks });
+            const finalSummary = { ...sim.summary, newUnlocks: unlocks };
+            setSummary(finalSummary);
+            void generatePostRunDebrief(finalSummary, getBestDepth(archive)).then(setDebrief);
             break;
+          }
+
+          if (isGeminiActive() && !sim.finished && !sim.pendingStory) {
+            for (const m of [150, 350, 600]) {
+              if (sim.depthMeters >= m && !aiMilestonesHit.has(m)) {
+                aiMilestonesHit.add(m);
+                const strat = sim.getStratumForRow(sim.depthMeters);
+                const chDef = sim.getChassisDef();
+                void generateStratumVoiceTransmission({
+                  depth: sim.depthMeters,
+                  stratumName: strat.name,
+                  chassisName: chDef.name,
+                  oxygenPct: Math.round(sim.oxygen),
+                  submerged: sim.isSubmergedInWater,
+                  styleRank: sim.styleRank,
+                  causeHint: sim.oxygenStateLabel ?? undefined,
+                }).then((tx) => {
+                  if (!sim.finished) {
+                    sim.activeTicker = {
+                      speaker: 'CORO_ABISAL',
+                      name: tx.speakerName,
+                      text: tx.text,
+                      color: tx.fromAi ? '#C084FC' : '#38BDF8',
+                      timer: 340,
+                    };
+                  }
+                });
+                break;
+              }
+            }
           }
         }
       }
@@ -3107,6 +3148,19 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                               ★ {u}
                             </div>
                           ))}
+                        </div>
+                      )}
+
+                      {debrief && (
+                        <div className="p-3 border-2 border-[#C084FC]/60 bg-[#140F24]/90 space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-pixel text-[10px] text-[#C084FC]">{debrief.missionTitle}</span>
+                            <span className="font-pixel text-[8px] px-1.5 py-0.5 border border-[#C084FC]/60 text-[#E9D5FF]">
+                              {debrief.fromAi ? 'IA GEMINI' : 'ARCHIVO LOCAL'}
+                            </span>
+                          </div>
+                          <p className="text-xs text-[#E4E4E7] leading-snug">{debrief.diagnosis}</p>
+                          <p className="text-[11px] font-mono text-[#38BDF8]">↳ {debrief.nextTip}</p>
                         </div>
                       )}
 
