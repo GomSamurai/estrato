@@ -13,6 +13,7 @@ import {
   CENTER_COL,
   ChassisId,
   CosmeticId,
+  GrappleDragPreview,
   GRID_COLS,
   LAST_BREATH_FRAMES,
   OperatorCosmetics,
@@ -454,7 +455,8 @@ export function renderSimulation(
   hoveredCell?: { r: number; c: number } | null,
   visualSettings: VisualSettings = DEFAULT_VISUALS,
   rmbDrag?: RmbDragPreview | null,
-  grappleAimActive = false
+  grappleAimActive = false,
+  grapplePreview?: GrappleDragPreview | null
 ): void {
   const vH = getVirtualHeight(width, height);
   const [buf, v] = ensureVirtualBuffer(VIRTUAL_W, vH);
@@ -1731,6 +1733,37 @@ export function renderSimulation(
     }
   }
 
+  // Bidirectional Grapple-Drag Preview (drag toward player = ATRAER, drag toward block/up = SUBIR)
+  if (grapplePreview && !sim.finished) {
+    const bx = Math.round(worldColToVX(grapplePreview.targetC + 0.5, leftWorldCol));
+    const by = Math.round((grapplePreview.targetR + 0.5 - topWorldRow) * VIRTUAL_CELL);
+    const gx = Math.round(worldColToVX(grapplePreview.targetC, leftWorldCol));
+    const gy = Math.round((grapplePreview.targetR - topWorldRow) * VIRTUAL_CELL);
+    const isZip = grapplePreview.mode === 'ZIP_ONTOP';
+    const isPull = grapplePreview.mode === 'PULL_TO_FRONT';
+    const col = isPull ? '#FACC15' : '#38BDF8';
+    drawPixelReticle(v, gx, gy, col);
+    if (isZip) {
+      const destX = bx;
+      const destY = Math.round((grapplePreview.targetR - 0.5 - topWorldRow) * VIRTUAL_CELL);
+      drawPixelLine(v, bx, by, destX, destY, '#09090B', 4);
+      drawPixelLine(v, bx, by, destX, destY, '#38BDF8', 2);
+      v.fillStyle = '#FFFFFF';
+      v.fillRect(destX - 3, destY - 2, 6, 3);
+      drawPixelText(v, grapplePreview.label || 'SUBIR', Math.max(24, Math.min(VIRTUAL_W - 44, bx)), Math.max(10, destY - 8), '#38BDF8', { outline: '#09090B', align: 'center' });
+    } else if (isPull) {
+      const pcx = Math.round(worldColToVX(pCol + Math.sign(grapplePreview.targetC - pCol || sim.facing) * 0.9 + 0.5, leftWorldCol));
+      const pcy = Math.round((pRow + 0.5 - topWorldRow) * VIRTUAL_CELL);
+      drawPixelLine(v, bx, by, pcx, pcy, '#09090B', 4);
+      drawPixelLine(v, bx, by, pcx, pcy, '#FACC15', 2);
+      v.fillStyle = '#FACC15';
+      v.fillRect(pcx - 2, pcy - 2, 5, 5);
+      drawPixelText(v, grapplePreview.label || 'ATRAER', Math.max(24, Math.min(VIRTUAL_W - 44, bx)), Math.max(10, by - 12), '#FACC15', { outline: '#09090B', align: 'center' });
+    } else {
+      drawPixelText(v, grapplePreview.label || 'GARFIO', Math.max(24, Math.min(VIRTUAL_W - 44, bx)), Math.max(10, by - 12), '#E4E4E7', { outline: '#09090B', align: 'center' });
+    }
+  }
+
   // ==================== INTELLIGENT ENEMY ECOSYSTEM & PROJECTILES ====================
   const archonLive = sim.enemies.entities.find((e) => e.species === 'HIVE_ARCHON');
   for (const ent of sim.enemies.entities) {
@@ -1780,16 +1813,26 @@ export function renderSimulation(
   // ==================== EXO-RIG PLAYER, VERLET SCARF & AFTERIMAGES ====================
   drawPlayer(v, sim, topWorldRow, leftWorldCol, timeSec, baseStratum);
 
-  // Wall-cling Climb Stamina vertical gauge beside player when < 98%
-  if (sim.climbStamina < sim.climbMaxStamina * 0.98 && !sim.finished) {
+  // Wall-cling Climb Stamina vertical gauge beside player when < 98% or in cooldown delay
+  if ((sim.climbStamina < sim.climbMaxStamina * 0.98 || sim.climbStaminaDelay > 0) && !sim.finished) {
     const ratio = Math.max(0, Math.min(1, sim.climbStamina / Math.max(1, sim.climbMaxStamina)));
     const barX = Math.round(worldColToVX(sim.px + 0.5, leftWorldCol)) + (sim.facing > 0 ? -15 : 13);
     const barY = Math.round((sim.py - 0.5 - topWorldRow) * VIRTUAL_CELL) - 10;
     v.fillStyle = '#09090B';
     v.fillRect(barX - 1, barY - 1, 4, 20);
     const fillH = Math.round(18 * ratio);
-    v.fillStyle = ratio > 0.35 ? '#A3E635' : '#F43F5E';
+    v.fillStyle = sim.climbStamina < 22 ? '#F43F5E' : sim.climbStaminaDelay > 0 ? '#FACC15' : '#A3E635';
     v.fillRect(barX, barY + (18 - fillH), 2, fillH);
+  }
+
+  // Diegetic Submersion / Atmosphere Alert over player
+  if ((sim.isSubmergedInWater || sim.oxygenStateLabel === 'MIASMA TÓXICO') && !sim.finished) {
+    const sx = Math.round(worldColToVX(sim.px + 0.5, leftWorldCol));
+    const sy = Math.round((sim.py - 1.55 - topWorldRow) * VIRTUAL_CELL);
+    const pulse = Math.floor(timeSec * 8) % 2 === 0;
+    const label = sim.isSubmergedInWater ? 'SUMERGIDO!' : 'MIASMA!';
+    const col = sim.isSubmergedInWater ? (pulse ? '#38BDF8' : '#F43F5E') : '#A3E635';
+    drawPixelText(v, label, sx, sy, col, { outline: '#09090B', align: 'center' });
   }
 
   // ==================== UNIFIED PIXEL FX LAYER ====================
@@ -2458,6 +2501,16 @@ export function renderSimulation(
       ctx.fillRect(0, 0, width, height);
     }
   }
+  if (sim.getRigLevel() >= 100) {
+    const crestY = Math.round(-19 + Math.sin(timeSec * 5) * 1.5);
+    ctx.fillStyle = '#09090B';
+    ctx.fillRect(-3, crestY - 2, 6, 5);
+    ctx.fillStyle = Math.floor(timeSec * 8) % 2 === 0 ? '#FEF08A' : '#FACC15';
+    ctx.fillRect(-2, crestY - 1, 4, 3);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(-1, crestY, 2, 1);
+  }
+
   ctx.restore();
 }
 
@@ -2503,7 +2556,17 @@ function drawRetainingWalls(
     ctx.translate(VIRTUAL_W, Math.round(y));
     ctx.scale(-1, 1);
     ctx.drawImage(wallStrip, 0, 0);
-    ctx.restore();
+    if (sim.getRigLevel() >= 100) {
+    const crestY = Math.round(-19 + Math.sin(timeSec * 5) * 1.5);
+    ctx.fillStyle = '#09090B';
+    ctx.fillRect(-3, crestY - 2, 6, 5);
+    ctx.fillStyle = Math.floor(timeSec * 8) % 2 === 0 ? '#FEF08A' : '#FACC15';
+    ctx.fillRect(-2, crestY - 1, 4, 3);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(-1, crestY, 2, 1);
+  }
+
+  ctx.restore();
   }
 
   // Inner shaft rim + lateral off-screen expansion mist & directional chevrons
@@ -2674,6 +2737,14 @@ export function drawCharacterAccessory(
       drawPixelLine(ctx, x0, y0, x1, y1, band || isOverdrive ? '#FACC15' : '#5B21B6', cloakW);
       ctx.fillStyle = '#A78BFA';
       ctx.fillRect(x1 - pxScale, y1 - pxScale, pxScale, pxScale);
+      continue;
+    }
+    if (capeId === 'COS_CAPE_APEX_SOVEREIGN') {
+      const cloakW = Math.max(3, coreW + pxScale * (i < 2 ? 2 : 1));
+      const shimmer = Math.floor(timeSec * 12 + i) % 3 === 0;
+      drawPixelLine(ctx, x0, y0, x1, y1 + 1, '#09090B', cloakW + 2);
+      drawPixelLine(ctx, x0, y0, x1, y1, shimmer || isOverdrive ? '#FEF08A' : i % 2 === 0 ? '#FACC15' : '#B45309', cloakW);
+      drawPixelLine(ctx, x0, y0 - pxScale, x1, y1 - pxScale, '#FFFFFF', 1);
       continue;
     }
 
@@ -2911,6 +2982,16 @@ function drawPlayer(
       drawPixelLine(ctx, dcx - 3, dcy - s * 2, dcx, dcy + s * 2, dirCol, 1);
       drawPixelLine(ctx, dcx + 3, dcy - s * 2, dcx, dcy + s * 2, dirCol, 1);
     }
+  }
+
+  if (sim.getRigLevel() >= 100) {
+    const crestY = Math.round(-19 + Math.sin(timeSec * 5) * 1.5);
+    ctx.fillStyle = '#09090B';
+    ctx.fillRect(-3, crestY - 2, 6, 5);
+    ctx.fillStyle = Math.floor(timeSec * 8) % 2 === 0 ? '#FEF08A' : '#FACC15';
+    ctx.fillRect(-2, crestY - 1, 4, 3);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(-1, crestY, 2, 1);
   }
 
   ctx.restore();
@@ -3184,6 +3265,18 @@ function drawCosmeticAura(
     ctx.fillRect(ex - Math.floor(core / 2) - 1, ey - Math.floor(core / 2) - 1, core + 2, core + 2);
     ctx.fillStyle = '#09090B';
     ctx.fillRect(ex - Math.floor(core / 2), ey - Math.floor(core / 2), core, core);
+    return;
+  }
+  if (auraId === 'COS_AURA_APEX_ORBIT') {
+    for (let k = 0; k < 4; k++) {
+      const a = timeSec * 4.4 + (k * Math.PI) / 2;
+      const ox = Math.round(Math.cos(a) * 14 * scaleToCell - vx * 0.35 * scaleToCell);
+      const oy = Math.round((-3 + Math.sin(a) * 7) * scaleToCell - vy * 0.25 * scaleToCell);
+      ctx.fillStyle = '#09090B';
+      ctx.fillRect(ox - s, oy - s, s * 3, s * 3);
+      ctx.fillStyle = k % 2 === 0 || isOverdrive ? '#FEF08A' : '#FACC15';
+      ctx.fillRect(ox, oy, Math.max(1, s * 1.6), Math.max(1, s * 1.6));
+    }
   }
 }
 
@@ -3286,6 +3379,22 @@ function drawCosmeticHeadgear(
       ctx.fillRect(px - s - 1, py - 1, s * 2 + 2, h + 2);
       ctx.fillStyle = p === 0 || isOverdrive ? '#FEF08A' : '#FACC15';
       ctx.fillRect(px - s, py, s * 2, h);
+    }
+    return;
+  }
+  if (headId === 'COS_HEAD_APEX_DIADEM') {
+    for (let p = -1; p <= 1; p++) {
+      const px = Math.round(p * 5 * scaleToCell - vx * 0.2 * scaleToCell);
+      const h = p === 0 ? 6 * s : 4 * s;
+      const py = headTopY - Math.round((5 + Math.cos(timeSec * 5 + p) * 1.1) * scaleToCell) - h;
+      ctx.fillStyle = '#09090B';
+      ctx.fillRect(px - s - 1, py - 1, s * 2 + 2, h + 2);
+      ctx.fillStyle = p === 0 ? '#FACC15' : '#FB7185';
+      ctx.fillRect(px - s, py, s * 2, h);
+      if (p === 0) {
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(px, py + s, s, s);
+      }
     }
   }
 }

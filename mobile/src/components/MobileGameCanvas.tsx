@@ -28,6 +28,8 @@ import {
   ChassisId,
   DT,
   GameMode,
+  GrappleDragPreview,
+  GrappleMode,
   GRID_COLS,
   InRunCinematicEvent,
   MaterialBag,
@@ -85,6 +87,7 @@ interface MobileHudState {
   oxygen: number;
   maxOxygen: number;
   inLastBreath: boolean;
+  oxygenStateLabel: string | null;
   isotopes: number;
   shields: number;
   rerolls: number;
@@ -131,6 +134,29 @@ interface MobileHudState {
   bankedMaterials: MaterialBag;
   combinedIsotopesPool: number;
   combinedMaterialsPool: MaterialBag;
+}
+
+function computeBidirectionalGrappleMode(
+  sim: EstratoSimulation,
+  targetR: number,
+  targetC: number,
+  dx: number,
+  dy: number,
+  cellSize: number
+): GrappleMode {
+  const dist = Math.hypot(dx, dy);
+  if (dist < Math.max(16, cellSize * 0.38)) return 'AUTO';
+  const vx = targetC - sim.gridCol;
+  const vy = targetR - sim.gridRow;
+  const vLen = Math.hypot(vx, vy) || 1;
+  const dot = (dx * vx + dy * vy) / (dist * vLen);
+  if (dot >= 0.25 || (dy <= -Math.max(18, cellSize * 0.42) && Math.abs(dy) >= Math.abs(dx) * 0.7)) {
+    return 'ZIP_ONTOP';
+  }
+  if (dot <= -0.25) {
+    return 'PULL_TO_FRONT';
+  }
+  return 'AUTO';
 }
 
 function computeTouchSwapDirection(
@@ -327,6 +353,7 @@ export const MobileGameCanvas: React.FC<MobileGameCanvasProps> = ({
     oxygen: 100,
     maxOxygen: 100,
     inLastBreath: false,
+    oxygenStateLabel: null,
     isotopes: 0,
     shields: 0,
     rerolls: archive.infra.reroll,
@@ -369,6 +396,7 @@ export const MobileGameCanvas: React.FC<MobileGameCanvasProps> = ({
   });
 
   const dragPreviewRef = useRef<RmbDragPreview | null>(null);
+  const grappleDragPreviewRef = useRef<GrappleDragPreview | null>(null);
   const lastBiomeIdRef = useRef(0);
   const lastDrillIdRef = useRef(0);
   const lastFallImpactsRef = useRef(0);
@@ -384,7 +412,7 @@ export const MobileGameCanvas: React.FC<MobileGameCanvasProps> = ({
   });
   const canvasTouchRef = useRef<{
     id: number;
-    mode: 'BLOCK' | 'FREE' | 'DOWN_DRILL' | 'WALL_CLIMB' | 'WALK_HOLD' | 'TURN_AIM' | 'DONE';
+    mode: 'BLOCK' | 'FREE' | 'DOWN_DRILL' | 'WALL_CLIMB' | 'WALK_HOLD' | 'TURN_AIM' | 'GRAPPLE_DRAG' | 'DONE';
     startX: number;
     startY: number;
     startTime: number;
@@ -612,7 +640,8 @@ export const MobileGameCanvas: React.FC<MobileGameCanvasProps> = ({
               ),
             },
             dragPreviewRef.current,
-            grappleAimRef.current
+            grappleAimRef.current,
+            grappleDragPreviewRef.current
           );
         }
       }
@@ -628,6 +657,7 @@ export const MobileGameCanvas: React.FC<MobileGameCanvasProps> = ({
           oxygen: Math.round(sim.oxygen),
           maxOxygen: sim.maxOxygen,
           inLastBreath: sim.inLastBreath,
+          oxygenStateLabel: sim.oxygenStateLabel,
           isotopes: sim.isotopes,
           shields: sim.kineticShields + (sim.anvilShieldAvailable ? 1 : 0),
           rerolls: sim.rerollsRemaining,
@@ -817,12 +847,14 @@ export const MobileGameCanvas: React.FC<MobileGameCanvasProps> = ({
           const cur = canvasTouchRef.current;
           const liveSim = simRef.current;
           if (!cur || cur.id !== touchId || cur.fired || !liveSim || pausedRef.current || liveSim.finished) return;
-          const fired = liveSim.triggerTetherAt(rT, cT);
+          cur.mode = 'GRAPPLE_DRAG';
           cur.fired = true;
-          cur.mode = 'DONE';
+          cur.anchorR = rT;
+          cur.anchorC = cT;
           dragPreviewRef.current = null;
-          triggerHaptic(fired ? 18 : 8, hapticsRef.current);
-        }, 280);
+          grappleDragPreviewRef.current = { targetR: rT, targetC: cT, mode: 'AUTO', valid: true, label: 'GARFIO' };
+          triggerHaptic(12, hapticsRef.current);
+        }, 230);
       }
       return;
     }
@@ -902,12 +934,14 @@ export const MobileGameCanvas: React.FC<MobileGameCanvasProps> = ({
           const cur = canvasTouchRef.current;
           const liveSim = simRef.current;
           if (!cur || cur.id !== touchId || cur.fired || !liveSim || pausedRef.current || liveSim.finished) return;
-          const fired = liveSim.triggerTetherAt(rT, cT);
+          cur.mode = 'GRAPPLE_DRAG';
           cur.fired = true;
-          cur.mode = 'DONE';
+          cur.anchorR = rT;
+          cur.anchorC = cT;
           dragPreviewRef.current = null;
-          triggerHaptic(fired ? 18 : 8, hapticsRef.current);
-        }, 280);
+          grappleDragPreviewRef.current = { targetR: rT, targetC: cT, mode: 'AUTO', valid: true, label: 'GARFIO' };
+          triggerHaptic(12, hapticsRef.current);
+        }, 230);
       }
     }
   };
@@ -952,6 +986,18 @@ export const MobileGameCanvas: React.FC<MobileGameCanvasProps> = ({
           }
         }
       }
+      return;
+    }
+
+    if (g.mode === 'GRAPPLE_DRAG') {
+      const gMode = computeBidirectionalGrappleMode(sim, g.anchorR, g.anchorC, dx, dy, g.cellSize);
+      grappleDragPreviewRef.current = {
+        targetR: g.anchorR,
+        targetC: g.anchorC,
+        mode: gMode,
+        valid: true,
+        label: gMode === 'ZIP_ONTOP' ? 'SUBIR' : gMode === 'PULL_TO_FRONT' ? 'ATRAER' : 'GARFIO',
+      };
       return;
     }
 
@@ -1030,6 +1076,7 @@ export const MobileGameCanvas: React.FC<MobileGameCanvasProps> = ({
       const upSwipePx = Math.max(24, Math.round(g.cellSize * 0.55));
       const sideSwipePx = Math.max(24, Math.round(g.cellSize * 0.52));
 
+      const crushDanger = sim.coyoteCrushTimer > 0 || (sim.overheadDangerCol && sim.overheadDangerDist <= 2.2);
       if (touchModeRef.current === 'GESTURES' && dy <= -upSwipePx && Math.abs(dy) > Math.abs(dx) * 1.2) {
         if (sim.overheadDangerDist <= 4.5 || sim.coyoteCrushTimer > 0) {
           if (!g.airBrakeFired) {
@@ -1038,7 +1085,7 @@ export const MobileGameCanvas: React.FC<MobileGameCanvasProps> = ({
             g.fired = true;
             triggerHaptic(18, hapticsRef.current);
           }
-        } else if ((wallL || wallR) && sim.climbStamina > 12) {
+        } else if (!crushDanger && (wallL || wallR) && sim.climbStamina > 12) {
           g.mode = 'WALL_CLIMB';
           g.fired = true;
           touchInputRef.current.up = true;
@@ -1107,7 +1154,11 @@ export const MobileGameCanvas: React.FC<MobileGameCanvasProps> = ({
     const dy = touch.clientY - g.startY;
     const dist = Math.hypot(dx, dy);
 
-    if (g.mode === 'TURN_AIM' && sim && !pausedRef.current && !sim.finished) {
+    if (g.mode === 'GRAPPLE_DRAG' && sim && !pausedRef.current && !sim.finished) {
+      const gMode = computeBidirectionalGrappleMode(sim, g.anchorR, g.anchorC, dx, dy, g.cellSize);
+      const fired = sim.triggerTetherAt(g.anchorR, g.anchorC, gMode);
+      triggerHaptic(fired ? 18 : 8, hapticsRef.current);
+    } else if (g.mode === 'TURN_AIM' && sim && !pausedRef.current && !sim.finished) {
       if (dist < 12 && !g.lastTurnAim) {
         sim.flipFacingInPlace();
         triggerHaptic(8, hapticsRef.current);
@@ -1167,6 +1218,7 @@ export const MobileGameCanvas: React.FC<MobileGameCanvasProps> = ({
     }
 
     dragPreviewRef.current = null;
+    grappleDragPreviewRef.current = null;
     canvasTouchRef.current = null;
     if (!sliderTouchRef.current) {
       touchInputRef.current = { left: false, right: false, up: false, down: false, slam: false };
@@ -1301,9 +1353,12 @@ export const MobileGameCanvas: React.FC<MobileGameCanvasProps> = ({
         {/* Slim Vital Bars: O2 + Shields + Overdrive */}
         <div className="grid grid-cols-12 items-center gap-2">
           <div className="col-span-6 space-y-0.5">
-            <div className="flex justify-between font-mono text-[9px]">
+            <div className="flex justify-between font-mono text-[9px] gap-1">
               <span className={hud.inLastBreath ? 'text-[#F43F5E] font-bold animate-pulse' : 'text-[#38BDF8]'}>
                 {hud.inLastBreath ? 'ÚLTIMO ALIENTO' : `O₂ ${hud.oxygen}%`}
+                {hud.oxygenStateLabel && !hud.inLastBreath ? (
+                  <span className="ml-1 text-[8px] text-[#FACC15]">{hud.oxygenStateLabel}</span>
+                ) : null}
               </span>
               {hud.shields > 0 && <span className="text-[#A3E635]">🛡️×{hud.shields}</span>}
             </div>

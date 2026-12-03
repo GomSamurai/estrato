@@ -24,6 +24,16 @@ export type CharacterAccessoryStyle =
   | 'TETHER'
   | 'PLASMA_VEIL';
 
+export type GrappleMode = 'AUTO' | 'ZIP_ONTOP' | 'PULL_TO_FRONT';
+
+export interface GrappleDragPreview {
+  targetR: number;
+  targetC: number;
+  mode: GrappleMode;
+  valid: boolean;
+  label: string;
+}
+
 export interface RmbDragPreview {
   r: number;
   c: number;
@@ -700,7 +710,11 @@ export type CosmeticId =
   | 'COS_TRAIL_CRYO_MIST'
   | 'COS_TRAIL_PLASMA_ARC'
   | 'COS_TRAIL_MAGMA_DROPS'
-  | 'COS_TRAIL_STARLIGHT';
+  | 'COS_TRAIL_STARLIGHT'
+  | 'COS_CAPE_APEX_SOVEREIGN'
+  | 'COS_HEAD_APEX_DIADEM'
+  | 'COS_AURA_APEX_ORBIT'
+  | 'COS_TRAIL_APEX_GOLD';
 
 export interface OperatorCosmetics {
   cape: CosmeticId;
@@ -716,6 +730,7 @@ export interface CosmeticDef {
   rarity: CosmeticRarity;
   isoCost: number;
   minDepth: number;
+  minLevel?: number;
   color: string;
   accent: string;
   physicsNote: string;

@@ -51,6 +51,7 @@ import {
   getOperatorMasteryRank,
   getOperatorProfile,
   getXpForNextLevel,
+  MAX_OPERATOR_LEVEL,
   refreshCompletedContracts,
   saveArchive,
   selectOperatorChassis,
@@ -272,7 +273,7 @@ export const MobileHub: React.FC<MobileHubProps> = ({
   const prevLevelXp = rigLevel <= 1 ? 0 : getXpForNextLevel(rigLevel - 1);
   const nextLevelXp = getXpForNextLevel(rigLevel);
   const xpPct =
-    rigLevel >= 30
+    rigLevel >= MAX_OPERATOR_LEVEL
       ? 100
       : Math.max(0, Math.min(100, Math.round((((activeOp.xp || 0) - prevLevelXp) / Math.max(1, nextLevelXp - prevLevelXp)) * 100)));
 
@@ -307,6 +308,7 @@ export const MobileHub: React.FC<MobileHubProps> = ({
               COS_TRAIL_MAGMA_DROPS: ['#EA580C', '#FACC15'],
               COS_TRAIL_PLASMA_ARC: ['#C084FC', '#38BDF8'],
               COS_TRAIL_STARLIGHT: ['#F472B6', '#FEF08A', '#38BDF8'],
+              COS_TRAIL_APEX_GOLD: ['#FEF08A', '#FACC15', '#FB7185'],
             };
             const cols = paletteMap[equippedCosmetics.trail] || ['#38BDF8'];
             for (let p = 0; p < 8; p++) {
@@ -524,7 +526,7 @@ export const MobileHub: React.FC<MobileHubProps> = ({
               />
               <div className="min-w-0 flex-1 space-y-1.5">
                 <div className="font-pixel text-[9px]" style={{ color: activeChassis.accentColor }}>
-                  {activeChassis.code} · NIVEL {rigLevel}
+                  {activeChassis.code} · NIVEL {rigLevel} / {MAX_OPERATOR_LEVEL}
                 </div>
                 <div className="font-display text-xl font-bold text-white truncate">{activeChassis.name}</div>
                 <div className="h-2 bg-[#09090B] border border-[#2B2D38]">
@@ -1523,12 +1525,13 @@ export const MobileHub: React.FC<MobileHubProps> = ({
                     const isOwned = owned.has(item.id);
                     const isEquipped = equippedIds[item.slot] === item.id;
                     const depthLocked = item.minDepth > bestDepth && !isOwned;
+                    const levelLocked = (item.minLevel ?? 0) > rigLevel && !isOwned;
                     const canAfford = archive.isotopes >= item.isoCost;
                     return (
                       <div
                         key={item.id}
                         className={`pixel-panel p-3.5 space-y-2 ${
-                          isEquipped ? 'border-[#FACC15] bg-[#19160D]' : depthLocked ? 'opacity-75' : ''
+                          isEquipped ? 'border-[#FACC15] bg-[#19160D]' : depthLocked || levelLocked ? 'opacity-75' : ''
                         }`}
                       >
                         <div className="flex items-start justify-between gap-2">
@@ -1547,8 +1550,13 @@ export const MobileHub: React.FC<MobileHubProps> = ({
                         </div>
                         <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-[#232530]">
                           <span className="font-mono text-[11px] text-[#FACC15]">
-                            {item.isoCost === 0 ? 'INCLUIDO' : `${item.isoCost} ISO`}
+                            {(item.minLevel ?? 0) >= 100
+                              ? 'ÁPICE NIV. 100'
+                              : item.isoCost === 0
+                                ? 'INCLUIDO'
+                                : `${item.isoCost} ISO`}
                             {item.minDepth > 0 ? ` · -${item.minDepth}m` : ''}
+                            {(item.minLevel ?? 0) > 0 && (item.minLevel ?? 0) < 100 ? ` · Niv.${item.minLevel}` : ''}
                           </span>
                           {isEquipped ? (
                             <span className="font-pixel text-[9px] text-[#FACC15]">EQUIPADO</span>
@@ -1567,6 +1575,8 @@ export const MobileHub: React.FC<MobileHubProps> = ({
                             >
                               EQUIPAR
                             </button>
+                          ) : levelLocked ? (
+                            <span className="font-pixel text-[8px] text-[#FACC15]">NIV.{item.minLevel} ÁPICE</span>
                           ) : depthLocked ? (
                             <span className="font-pixel text-[8px] text-[#71717A]">COTA -{item.minDepth}M</span>
                           ) : (

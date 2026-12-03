@@ -19,7 +19,7 @@ import {
   VisualSettings,
 } from '../types/game';
 import { CHASSIS_LIST, LORE_FRAGMENTS, MODULES } from '../data/catalog';
-import { DEFAULT_OPERATOR_COSMETICS, getCosmeticDef } from '../data/cosmetics';
+import { APEX_LV100_COSMETICS, DEFAULT_OPERATOR_COSMETICS, getCosmeticDef } from '../data/cosmetics';
 import { ARTIFACT_MILESTONES, ARTIFACTS } from '../data/collectibles';
 import { getReconstructionCost } from '../data/elevators';
 import {
@@ -111,12 +111,23 @@ export function saveVisualSettings(s: VisualSettings): void {
 
 const DEFAULT_UNLOCKED_MODULES = MODULES.filter((m) => !m.unlockCost).map((m) => m.id);
 
-export function getLevelFromXp(xp: number): number {
-  return Math.min(30, 1 + Math.floor(Math.sqrt(Math.max(0, xp) / 110)));
-}
+export const MAX_OPERATOR_LEVEL = 100;
 
 export function getXpForNextLevel(level: number): number {
-  return level * level * 110;
+  if (level <= 0) return 0;
+  return Math.round(350 * Math.pow(level, 2.35));
+}
+
+export function getLevelFromXp(xp: number): number {
+  const safeXp = Math.max(0, xp);
+  let lv = Math.min(MAX_OPERATOR_LEVEL, 1 + Math.floor(Math.pow(safeXp / 350, 1 / 2.35)));
+  while (lv < MAX_OPERATOR_LEVEL && safeXp >= getXpForNextLevel(lv)) {
+    lv++;
+  }
+  while (lv > 1 && safeXp < getXpForNextLevel(lv - 1)) {
+    lv--;
+  }
+  return lv;
 }
 
 export function getDefaultMaterials(): MaterialBag {
@@ -217,12 +228,14 @@ export function normalizeOperatorProfile(
   } else {
     hydratedBelt[0] = base.equippedBelt[0];
   }
+  const level = getLevelFromXp(xp);
   const ownedSet = new Set<CosmeticId>([
     'COS_CAPE_NONE',
     'COS_HEAD_NONE',
     'COS_AURA_NONE',
     'COS_TRAIL_NONE',
     ...(Array.isArray(raw.ownedCosmetics) ? (raw.ownedCosmetics as CosmeticId[]) : []),
+    ...(level >= MAX_OPERATOR_LEVEL ? APEX_LV100_COSMETICS : []),
   ]);
   const eqRaw = raw.equippedCosmetics;
   const equippedCosmetics: OperatorCosmetics = {
@@ -233,7 +246,7 @@ export function normalizeOperatorProfile(
   };
   return {
     xp,
-    level: getLevelFromXp(xp),
+    level,
     rigUpgrades: normalizeRigUpgrades(raw.rigUpgrades),
     craftedRelics: Array.isArray(raw.craftedRelics) ? Array.from(new Set(raw.craftedRelics)) : [...base.craftedRelics],
     equippedRelics: Array.isArray(raw.equippedRelics) ? [...raw.equippedRelics] : [...base.equippedRelics],
@@ -904,18 +917,8 @@ export function applyRunResultToArchive(
 ): { updated: ArchiveSave; newUnlocks: string[] } {
   const opPrev = getOperatorProfile(current, summary.chassis);
   const prevLevel = opPrev.level || getLevelFromXp(opPrev.xp || 0);
-  const earnedXp =
-    summary.xpEarned ??
-    Math.max(
-      15,
-      summary.depthMeters * 2 +
-      summary.maxChain * 25 +
-      summary.parries * 45 +
-      summary.slagDestroyed * 12 +
-      (summary.enemiesKilled || 0) * 35 +
-      (summary.enemiesCrushed || 0) * 45 +
-      (summary.victory ? 300 : 0)
-    );
+  const baseEarnedXp = summary.xpEarned ?? 0;
+  const earnedXp = prevLevel >= 25 ? Math.round(baseEarnedXp * 1.04) : baseEarnedXp;
   const nextOpXp = (opPrev.xp || 0) + earnedXp;
   const nextLevel = getLevelFromXp(nextOpXp);
 
@@ -1179,6 +1182,9 @@ export function applyRunResultToArchive(
   if (nextLevel > prevLevel) {
     const chName = CHASSIS_LIST.find((c) => c.id === summary.chassis)?.callsign || 'Operador';
     newUnlocks.push(`${chName}: Nivel ${nextLevel} alcanzado`);
+    if (prevLevel < MAX_OPERATOR_LEVEL && nextLevel >= MAX_OPERATOR_LEVEL) {
+      newUnlocks.push(`${chName}: NIVEL 100 ÁPICE · Habilidad Suprema y Set Mítico Áureo desbloqueados`);
+    }
   }
 
   for (const artId of nextArtifacts) {
@@ -1388,6 +1394,7 @@ export function buyOperatorCosmetic(
   const profile = getOperatorProfile(archive, chassisId);
   const owned = new Set(profile.ownedCosmetics || []);
   if (owned.has(cosmeticId)) return null;
+  if (def.minLevel && profile.level < def.minLevel) return null;
   if (getBestDepth(archive) < def.minDepth || archive.isotopes < def.isoCost) return null;
 
   owned.add(cosmeticId);
@@ -1421,7 +1428,7 @@ export function equipOperatorCosmetic(
   if (!def) return archive;
   const profile = getOperatorProfile(archive, chassisId);
   const owned = new Set(profile.ownedCosmetics || []);
-  if (!owned.has(cosmeticId) && def.isoCost > 0) return archive;
+  if (!owned.has(cosmeticId) && (def.isoCost > 0 || (def.minLevel ?? 0) > 0)) return archive;
 
   const slotField = SLOT_FIELD_MAP[def.slot];
   const prevEq = profile.equippedCosmetics || { ...DEFAULT_OPERATOR_COSMETICS };

@@ -63,6 +63,7 @@ import {
   getOperatorMasteryRank,
   getOperatorProfile,
   getXpForNextLevel,
+  MAX_OPERATOR_LEVEL,
   refreshCompletedContracts,
   saveArchive,
   selectOperatorChassis,
@@ -436,7 +437,7 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
   const prevLevelXp = rigLevel <= 1 ? 0 : getXpForNextLevel(rigLevel - 1);
   const nextLevelXp = getXpForNextLevel(rigLevel);
   const xpProgress =
-    rigLevel >= 30
+    rigLevel >= MAX_OPERATOR_LEVEL
       ? 100
       : Math.max(0, Math.min(100, Math.round(((currentXp - prevLevelXp) / Math.max(1, nextLevelXp - prevLevelXp)) * 100)));
 
@@ -500,6 +501,7 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
               COS_TRAIL_MAGMA_DROPS: ['#EA580C', '#FACC15'],
               COS_TRAIL_PLASMA_ARC: ['#C084FC', '#38BDF8'],
               COS_TRAIL_STARLIGHT: ['#F472B6', '#FEF08A', '#38BDF8'],
+              COS_TRAIL_APEX_GOLD: ['#FEF08A', '#FACC15', '#FB7185'],
             };
             const cols = paletteMap[equippedCosmetics.trail] || ['#38BDF8'];
             for (let p = 0; p < 10; p++) {
@@ -836,8 +838,8 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
 
                   <div className="space-y-1.5">
                     <div className="flex justify-between text-xs font-mono tabular-nums text-[#A1A1AA]">
-                      <span>Experiencia (Máx 30)</span>
-                      <span>{rigLevel >= 30 ? 'MÁXIMO' : `${currentXp} / ${nextLevelXp} XP`}</span>
+                      <span>Experiencia (Máx {MAX_OPERATOR_LEVEL})</span>
+                      <span>{rigLevel >= MAX_OPERATOR_LEVEL ? 'ÁPICE MÁXIMO' : `${currentXp} / ${nextLevelXp} XP`}</span>
                     </div>
                     <div className="w-full h-2.5 bg-[#09090B] border border-[#2B2D38] overflow-hidden">
                       <div className="h-full bg-[#38BDF8] pixel-bar-seg transition-all" style={{ width: `${xpProgress}%` }} />
@@ -2597,13 +2599,14 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
                           const isOwned = owned.has(item.id);
                           const isEquipped = equippedIds[item.slot] === item.id;
                           const depthLocked = item.minDepth > bestDepth && !isOwned;
+                          const levelLocked = (item.minLevel ?? 0) > rigLevel && !isOwned;
                           const canAfford = archive.isotopes >= item.isoCost;
                           const rCol = rarityColors[item.rarity] || '#94A3B8';
                           return (
                             <div
                               key={item.id}
                               className={`pixel-panel p-4 flex flex-col justify-between gap-3 ${
-                                isEquipped ? 'border-[#FACC15] bg-[#19160D]' : depthLocked ? 'opacity-75' : ''
+                                isEquipped ? 'border-[#FACC15] bg-[#19160D]' : depthLocked || levelLocked ? 'opacity-75' : ''
                               }`}
                             >
                               <div className="space-y-1.5">
@@ -2614,11 +2617,18 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
                                   >
                                     {item.rarity}
                                   </span>
-                                  {item.minDepth > 0 && (
-                                    <span className="font-mono text-[10px] text-[#38BDF8]">
-                                      Cota -{item.minDepth}m
-                                    </span>
-                                  )}
+                                  <div className="flex items-center gap-2">
+                                    {(item.minLevel ?? 0) > 0 && (
+                                      <span className="font-mono text-[10px] text-[#FACC15]">
+                                        Niv.{item.minLevel} Ápice
+                                      </span>
+                                    )}
+                                    {item.minDepth > 0 && (
+                                      <span className="font-mono text-[10px] text-[#38BDF8]">
+                                        Cota -{item.minDepth}m
+                                      </span>
+                                    )}
+                                  </div>
                                 </div>
                                 <div className="flex items-center gap-2">
                                   <span
@@ -2633,7 +2643,11 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
 
                               <div className="pt-2 border-t border-[#232530] flex items-center justify-between gap-2">
                                 <span className="font-mono text-xs text-[#FACC15] tabular-nums">
-                                  {item.isoCost === 0 ? 'INCLUIDO' : `${item.isoCost} ISO`}
+                                  {(item.minLevel ?? 0) >= 100
+                                    ? 'ÁPICE NIV. 100'
+                                    : item.isoCost === 0
+                                      ? 'INCLUIDO'
+                                      : `${item.isoCost} ISO`}
                                 </span>
                                 {isEquipped ? (
                                   <span className="pixel-badge border-[#FACC15] text-[#FACC15]">EQUIPADO</span>
@@ -2651,6 +2665,8 @@ export const ArchiveHub: React.FC<ArchiveHubProps> = ({
                                   >
                                     EQUIPAR
                                   </button>
+                                ) : levelLocked ? (
+                                  <span className="font-pixel text-[9px] text-[#FACC15]">REQUIERE NIV. {item.minLevel} ÁPICE</span>
                                 ) : depthLocked ? (
                                   <span className="font-pixel text-[9px] text-[#71717A]">DESCUBRE -{item.minDepth}M</span>
                                 ) : (

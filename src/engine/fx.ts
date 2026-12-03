@@ -207,6 +207,8 @@ export function getAccessoryPhysicsProfile(
       return { damping: 0.88, gravity: 0.0062, segLen: 0.15, flutter: 0.0075, updraftScale: 1.4 };
     case 'COS_CAPE_CHRONO_CLOAK':
       return { damping: 0.87, gravity: 0.008, segLen: 0.17, flutter: 0.0065, updraftScale: 1.25 };
+    case 'COS_CAPE_APEX_SOVEREIGN':
+      return { damping: 0.90, gravity: 0.0055, segLen: 0.175, flutter: 0.0088, updraftScale: 1.48 };
     default:
       break;
   }
@@ -973,6 +975,8 @@ export class FxWorld {
         this.spawnCellularPixel(tail.x, tail.y, (Math.random() - 0.5) * 0.02, 0.01, 'CRYO', '#7DD3FC', 1.1, 14);
       } else if (eqCape === 'COS_CAPE_CHRONO_CLOAK' && ctx.frameCount % 4 === 0) {
         this.spawnCellularPixel(tail.x, tail.y, (Math.random() - 0.5) * 0.025, -0.01, 'SHARD_GLINT', '#FFFFFF', 1.2, 16);
+      } else if (eqCape === 'COS_CAPE_APEX_SOVEREIGN' && ctx.frameCount % 3 === 0) {
+        this.spawnCellularPixel(tail.x, tail.y, (Math.random() - 0.5) * 0.03, -0.014, 'SHARD_GLINT', '#FACC15', 1.4, 20);
       } else if (ctx.chassis === 'MKI_BRISA' && ctx.frameCount % 6 === 0) {
         this.spawnCellularPixel(ctx.px + 0.5, ctx.py - 0.1, -ctx.vx * 0.01, -0.012, 'STEAM', '#99F6E4', 1.0, 11);
       } else if (ctx.chassis === 'MKVI_QUANTUM' && ctx.frameCount % 6 === 0) {
@@ -994,6 +998,8 @@ export class FxWorld {
         this.spawnCellularPixel(feetX, ctx.py - 0.45, -ctx.vx * 0.02, (Math.random() - 0.5) * 0.025, 'SPARK', ctx.frameCount % 2 === 0 ? '#38BDF8' : '#C084FC', 1.3, 14);
       } else if (eqTrail === 'COS_TRAIL_STARLIGHT' && ctx.frameCount % 3 === 0) {
         this.spawnCellularPixel(feetX, ctx.py - 0.35, (Math.random() - 0.5) * 0.02, -0.01, 'VOID_SPARK', ctx.frameCount % 2 === 0 ? '#FFFFFF' : '#FACC15', 1.5, 22);
+      } else if (eqTrail === 'COS_TRAIL_APEX_GOLD' && ctx.frameCount % 2 === 0) {
+        this.spawnCellularPixel(feetX, ctx.py - 0.25, (Math.random() - 0.5) * 0.028, -0.016, 'SHARD_GLINT', ctx.frameCount % 4 === 0 ? '#FFFFFF' : '#FACC15', 1.6, 24);
       }
     }
 

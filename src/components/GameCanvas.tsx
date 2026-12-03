@@ -11,6 +11,8 @@ import {
   DT,
   GadgetId,
   GameMode,
+  GrappleDragPreview,
+  GrappleMode,
   GRID_COLS,
   HazardType,
   InRunCinematicEvent,
@@ -189,6 +191,7 @@ interface HudSnapshot {
   oxygen: number;
   maxOxygen: number;
   inLastBreath: boolean;
+  oxygenStateLabel: string | null;
   isotopes: number;
   isotopesBanked: number;
   maxChain: number;
@@ -260,6 +263,29 @@ interface HudSnapshot {
   bankedMaterials: MaterialBag;
   combinedIsotopesPool: number;
   combinedMaterialsPool: MaterialBag;
+}
+
+function computeBidirectionalGrappleMode(
+  sim: EstratoSimulation,
+  targetR: number,
+  targetC: number,
+  dx: number,
+  dy: number,
+  cellSize: number
+): GrappleMode {
+  const dist = Math.hypot(dx, dy);
+  if (dist < Math.max(16, cellSize * 0.38)) return 'AUTO';
+  const vx = targetC - sim.gridCol;
+  const vy = targetR - sim.gridRow;
+  const vLen = Math.hypot(vx, vy) || 1;
+  const dot = (dx * vx + dy * vy) / (dist * vLen);
+  if (dot >= 0.25 || (dy <= -Math.max(18, cellSize * 0.42) && Math.abs(dy) >= Math.abs(dx) * 0.7)) {
+    return 'ZIP_ONTOP';
+  }
+  if (dot <= -0.25) {
+    return 'PULL_TO_FRONT';
+  }
+  return 'AUTO';
 }
 
 export const GameCanvas: React.FC<GameCanvasProps> = ({
@@ -354,6 +380,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     oxygen: 100,
     maxOxygen: 100,
     inLastBreath: false,
+    oxygenStateLabel: null,
     isotopes: 0,
     isotopesBanked: 0,
     maxChain: 1,
@@ -423,6 +450,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     fired: boolean;
   } | null>(null);
   const rmbDragPreviewRef = useRef<RmbDragPreview | null>(null);
+  const grappleDragPreviewRef = useRef<GrappleDragPreview | null>(null);
   const canvasFrameRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -547,7 +575,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   });
   const canvasTouchRef = useRef<{
     id: number;
-    mode: 'BLOCK' | 'FREE' | 'DOWN_DRILL' | 'WALL_CLIMB' | 'WALK_HOLD' | 'TURN_AIM' | 'DONE';
+    mode: 'BLOCK' | 'FREE' | 'DOWN_DRILL' | 'WALL_CLIMB' | 'WALK_HOLD' | 'TURN_AIM' | 'GRAPPLE_DRAG' | 'DONE';
     startX: number;
     startY: number;
     startTime: number;
@@ -953,7 +981,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             hoveredCellRef.current,
             visualSettingsRef.current,
             rmbDragPreviewRef.current,
-            grappleAimRef.current
+            grappleAimRef.current,
+            grappleDragPreviewRef.current
           );
         }
       }
@@ -970,6 +999,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           oxygen: Math.round(sim.oxygen),
           maxOxygen: sim.maxOxygen,
           inLastBreath: sim.inLastBreath,
+          oxygenStateLabel: sim.oxygenStateLabel,
           isotopes: sim.isotopes,
           isotopesBanked: sim.isotopesBanked,
           maxChain: sim.maxChain,
@@ -1263,6 +1293,21 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           cur.fired = true;
           rmbDragPreviewRef.current = null;
         }, 190);
+      } else if (Math.hypot(hit.c - sim.gridCol, hit.r - sim.gridRow) <= sim.getTetherRange() + 0.45 && sim.tetherCooldown <= 0) {
+        const tid = touch.identifier;
+        const rT = hit.r;
+        const cT = hit.c;
+        touchLongPressTimerRef.current = window.setTimeout(() => {
+          const cur = canvasTouchRef.current;
+          const liveSim = simRef.current;
+          if (!cur || cur.id !== tid || cur.fired || !liveSim || pausedRef.current || liveSim.finished) return;
+          cur.mode = 'GRAPPLE_DRAG';
+          cur.fired = true;
+          cur.anchorR = rT;
+          cur.anchorC = cT;
+          rmbDragPreviewRef.current = null;
+          grappleDragPreviewRef.current = { targetR: rT, targetC: cT, mode: 'AUTO', valid: true, label: 'GARFIO' };
+        }, 230);
       }
       return;
     }
@@ -1324,6 +1369,30 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         cur.fired = true;
         rmbDragPreviewRef.current = null;
       }, 190);
+    } else if (hit && sim.tetherCooldown <= 0) {
+      const hitCell = sim.getCell(hit.r, hit.c);
+      const hasEnemyAt = sim.enemies.entities.some(
+        (en) => Math.hypot(en.x - (hit.c + 0.5), en.y - 0.5 - (hit.r + 0.5)) <= 1.15
+      );
+      const reachableTile =
+        Math.hypot(hit.c - sim.gridCol, hit.r - sim.gridRow) <= sim.getTetherRange() + 0.45 &&
+        (hitCell.state !== 'EMPTY' || hasEnemyAt);
+      if (reachableTile) {
+        const tid = touch.identifier;
+        const rT = hit.r;
+        const cT = hit.c;
+        touchLongPressTimerRef.current = window.setTimeout(() => {
+          const cur = canvasTouchRef.current;
+          const liveSim = simRef.current;
+          if (!cur || cur.id !== tid || cur.fired || !liveSim || pausedRef.current || liveSim.finished) return;
+          cur.mode = 'GRAPPLE_DRAG';
+          cur.fired = true;
+          cur.anchorR = rT;
+          cur.anchorC = cT;
+          rmbDragPreviewRef.current = null;
+          grappleDragPreviewRef.current = { targetR: rT, targetC: cT, mode: 'AUTO', valid: true, label: 'GARFIO' };
+        }, 230);
+      }
     }
   };
 
@@ -1365,6 +1434,18 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           }
         }
       }
+      return;
+    }
+
+    if (g.mode === 'GRAPPLE_DRAG') {
+      const gMode = computeBidirectionalGrappleMode(sim, g.anchorR, g.anchorC, dx, dy, g.cellSize);
+      grappleDragPreviewRef.current = {
+        targetR: g.anchorR,
+        targetC: g.anchorC,
+        mode: gMode,
+        valid: true,
+        label: gMode === 'ZIP_ONTOP' ? 'SUBIR' : gMode === 'PULL_TO_FRONT' ? 'ATRAER' : 'GARFIO',
+      };
       return;
     }
 
@@ -1471,7 +1552,10 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     const dy = touch.clientY - g.startY;
     const dist = Math.hypot(dx, dy);
 
-    if (g.mode === 'TURN_AIM' && sim && !pausedRef.current && !sim.finished) {
+    if (g.mode === 'GRAPPLE_DRAG' && sim && !pausedRef.current && !sim.finished) {
+      const gMode = computeBidirectionalGrappleMode(sim, g.anchorR, g.anchorC, dx, dy, g.cellSize);
+      sim.triggerTetherAt(g.anchorR, g.anchorC, gMode);
+    } else if (g.mode === 'TURN_AIM' && sim && !pausedRef.current && !sim.finished) {
       if (dist < 12 && !g.lastTurnAim) {
         sim.flipFacingInPlace();
       }
@@ -1513,6 +1597,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     }
 
     rmbDragPreviewRef.current = null;
+    grappleDragPreviewRef.current = null;
     canvasTouchRef.current = null;
     resetCanvasTouchInput();
   };
@@ -1742,6 +1827,11 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                           : `${hud.oxygen}%`}
                   </span>
                 </div>
+                {hud.oxygenStateLabel && !isOverdriveActive && !hud.inLastBreath && (
+                  <div className="font-mono text-[10px] text-[#FACC15] mb-1 tracking-wide">
+                    ⚠ {hud.oxygenStateLabel}
+                  </div>
+                )}
                 <div className="w-full h-3 bg-[#0B0C10] border border-[#2B2D38] p-0.5">
                   <div
                     className={`h-full pixel-bar-seg transition-all duration-100 ${isOverdriveActive ? 'bg-[#FACC15]' : hud.oxygen <= 25 ? 'bg-[#E11D48]' : 'bg-[#38BDF8]'
