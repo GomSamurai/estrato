@@ -177,12 +177,16 @@ export const MobileControlsSheet: React.FC<MobileControlsSheetProps> = ({
               <span className="text-[#38BDF8]">Dash direccional</span>
             </div>
             <div className="flex justify-between gap-2">
-              <span className="text-[#A1A1AA]">Mantener 0,25s en bloque + deslizar</span>
-              <span className="text-[#38BDF8] text-right">Hacia bloque: Subir · Hacia piloto: Atraer</span>
+              <span className="text-[#A1A1AA]">⛓ GARFIO + tocar bloque y deslizar sin soltar</span>
+              <span className="text-[#38BDF8] text-right">Hacia piloto: Atraer · Hacia bloque/↑: Subir o ir delante</span>
             </div>
-            <div className="flex justify-between">
-              <span className="text-[#A1A1AA]">Botón ⛓ GARFIO + tocar</span>
-              <span className="text-[#FACC15]">Apuntar anclaje/extracción</span>
+            <div className="flex justify-between gap-2">
+              <span className="text-[#A1A1AA]">Mantener 0,25s en bloque + deslizar</span>
+              <span className="text-[#FACC15] text-right">Garfio directo sin botón</span>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span className="text-[#A1A1AA]">Deslizar ↑ al contacto exacto (1 bloque)</span>
+              <span className="text-[#F43F5E] text-right">Parry aéreo (2+ apilados = letal)</span>
             </div>
             <div className="flex justify-between">
               <span className="text-[#A1A1AA]">Deslizar ↑ junto a pared</span>

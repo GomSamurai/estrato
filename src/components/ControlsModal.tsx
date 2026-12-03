@@ -367,8 +367,8 @@ export const ControlsModal: React.FC<ControlsModalProps> = ({
 
               <div className="pixel-panel p-3 bg-[#0E0F14] text-xs text-[#A1A1AA]">
                 <span className="font-pixel text-[9px] text-[#FACC15] mr-2">RATÓN SIEMPRE ACTIVO:</span>
-                Clic izquierdo perfora el bloque adyacente (o detona bloques ardiendo) · Mantener clic derecho y
-                deslizar permuta hacia izquierda, derecha, arriba o abajo.
+                Clic izquierdo perfora el bloque adyacente (o detona bloques ardiendo) · Clic derecho y arrastrar
+                permuta · Botón ⛓ GARFIO o Shift+arrastrar en un bloque: hacia el piloto lo atrae, hacia el bloque/↑ sube encima o te sitúa delante.
               </div>
             </>
           )}
@@ -470,6 +470,14 @@ export const ControlsModal: React.FC<ControlsModalProps> = ({
                   <div className="flex justify-between gap-2">
                     <span className="text-[#A1A1AA]">Tap bloque en ignición</span>
                     <span className="text-[#FB923C]">Detonar ya</span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span className="text-[#A1A1AA]">⛓ GARFIO o mantener 0,25s + deslizar</span>
+                    <span className="text-[#38BDF8] text-right">Atraer / Subir o ir delante</span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span className="text-[#A1A1AA]">Deslizar ↑ al contacto exacto (1 bloque)</span>
+                    <span className="text-[#F43F5E] text-right">Parry (2+ apilados = letal)</span>
                   </div>
                   <div className="flex justify-between gap-2">
                     <span className="text-[#A1A1AA]">Deslizar abajo / arriba aire</span>

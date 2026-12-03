@@ -151,15 +151,20 @@ function computeBidirectionalGrappleMode(
   cellSize: number
 ): GrappleMode {
   const dist = Math.hypot(dx, dy);
-  if (dist < Math.max(16, cellSize * 0.38)) return 'AUTO';
+  if (dist < Math.max(14, cellSize * 0.3)) return 'AUTO';
   const vx = targetC - sim.gridCol;
   const vy = targetR - sim.gridRow;
-  const vLen = Math.hypot(vx, vy) || 1;
+  const vLen = Math.hypot(vx, vy);
+  if (vLen < 0.01) {
+    if (dy <= -Math.max(14, cellSize * 0.34)) return 'ZIP_ONTOP';
+    if (dy >= Math.max(14, cellSize * 0.34)) return 'PULL_TO_FRONT';
+    return 'AUTO';
+  }
   const dot = (dx * vx + dy * vy) / (dist * vLen);
-  if (dot >= 0.25 || (dy <= -Math.max(18, cellSize * 0.42) && Math.abs(dy) >= Math.abs(dx) * 0.7)) {
+  if (dot >= 0.22 || (dy <= -Math.max(16, cellSize * 0.36) && Math.abs(dy) >= Math.abs(dx) * 0.65)) {
     return 'ZIP_ONTOP';
   }
-  if (dot <= -0.25) {
+  if (dot <= -0.22) {
     return 'PULL_TO_FRONT';
   }
   return 'AUTO';
@@ -789,33 +794,65 @@ export const MobileGameCanvas: React.FC<MobileGameCanvasProps> = ({
       Math.hypot(touch.clientX - playerPos.x, touch.clientY - playerPos.y) <= Math.max(26, playerPos.cellSize * 0.68);
     clearLongPressTimer();
 
-    // Directed Grapple Aim Mode: single tap fires grapple precisely onto tapped block/enemy!
+    // Directed Grapple Aim Mode: touch block/enemy & slide without lifting finger (toward player = PULL, toward block/up = ZIP)
     if (grappleAimRef.current && hit) {
-      const fired = sim.triggerTetherAt(hit.r, hit.c);
-      setGrappleAimActive(false);
-      triggerHaptic(fired ? 18 : 8, hapticsRef.current);
-      canvasTouchRef.current = {
-        id: touch.identifier,
-        mode: 'DONE',
-        startX: touch.clientX,
-        startY: touch.clientY,
-        startTime: performance.now(),
-        anchorR: hit.r,
-        anchorC: hit.c,
-        cellSize: hit.cellSize,
-        side: screenSide,
-        onCharacter: isOnCharacter,
-        fired: true,
-        airBrakeFired: false,
-        dashFlicked: false,
-        downDrillAnchorY: touch.clientY,
-        downDrillCount: 0,
-      };
+      const targetCell = sim.getCell(hit.r, hit.c);
+      const hasEnemyAt = sim.enemies.entities.some(
+        (en) => Math.hypot(en.x - (hit.c + 0.5), en.y - 0.5 - (hit.r + 0.5)) <= 1.15
+      );
+      if (targetCell.state !== 'EMPTY' || hasEnemyAt) {
+        dragPreviewRef.current = null;
+        grappleDragPreviewRef.current = {
+          targetR: hit.r,
+          targetC: hit.c,
+          mode: 'AUTO',
+          valid: true,
+          label: 'DESLIZA ←/→',
+        };
+        triggerHaptic(12, hapticsRef.current);
+        canvasTouchRef.current = {
+          id: touch.identifier,
+          mode: 'GRAPPLE_DRAG',
+          startX: touch.clientX,
+          startY: touch.clientY,
+          startTime: performance.now(),
+          anchorR: hit.r,
+          anchorC: hit.c,
+          cellSize: hit.cellSize,
+          side: screenSide,
+          onCharacter: isOnCharacter,
+          fired: true,
+          airBrakeFired: false,
+          dashFlicked: false,
+          downDrillAnchorY: touch.clientY,
+          downDrillCount: 0,
+        };
+      } else {
+        setGrappleAimActive(false);
+        triggerHaptic(8, hapticsRef.current);
+        canvasTouchRef.current = {
+          id: touch.identifier,
+          mode: 'DONE',
+          startX: touch.clientX,
+          startY: touch.clientY,
+          startTime: performance.now(),
+          anchorR: hit.r,
+          anchorC: hit.c,
+          cellSize: hit.cellSize,
+          side: screenSide,
+          onCharacter: isOnCharacter,
+          fired: true,
+          airBrakeFired: false,
+          dashFlicked: false,
+          downDrillAnchorY: touch.clientY,
+          downDrillCount: 0,
+        };
+      }
       return;
     }
 
     if (hit && sim.getCell(hit.r, hit.c).state === 'IGNITING') {
-      sim.triggerForceDetonate();
+      if (!sim.detonateConnectedGroup(hit.r, hit.c)) sim.triggerForceDetonate();
       triggerHaptic(14, hapticsRef.current);
       canvasTouchRef.current = {
         id: touch.identifier,
@@ -893,7 +930,7 @@ export const MobileGameCanvas: React.FC<MobileGameCanvasProps> = ({
           cur.anchorR = rT;
           cur.anchorC = cT;
           dragPreviewRef.current = null;
-          grappleDragPreviewRef.current = { targetR: rT, targetC: cT, mode: 'AUTO', valid: true, label: 'GARFIO' };
+          grappleDragPreviewRef.current = { targetR: rT, targetC: cT, mode: 'AUTO', valid: true, label: 'DESLIZA ←/→' };
           triggerHaptic(12, hapticsRef.current);
         }, 230);
       }
@@ -980,7 +1017,7 @@ export const MobileGameCanvas: React.FC<MobileGameCanvasProps> = ({
           cur.anchorR = rT;
           cur.anchorC = cT;
           dragPreviewRef.current = null;
-          grappleDragPreviewRef.current = { targetR: rT, targetC: cT, mode: 'AUTO', valid: true, label: 'GARFIO' };
+          grappleDragPreviewRef.current = { targetR: rT, targetC: cT, mode: 'AUTO', valid: true, label: 'DESLIZA ←/→' };
           triggerHaptic(12, hapticsRef.current);
         }, 230);
       }
@@ -1037,7 +1074,7 @@ export const MobileGameCanvas: React.FC<MobileGameCanvasProps> = ({
         targetC: g.anchorC,
         mode: gMode,
         valid: true,
-        label: gMode === 'ZIP_ONTOP' ? 'SUBIR' : gMode === 'PULL_TO_FRONT' ? 'ATRAER' : 'GARFIO',
+        label: gMode === 'ZIP_ONTOP' ? 'ESCALAR / IR' : gMode === 'PULL_TO_FRONT' ? 'ATRAER' : 'DESLIZA ←/→',
       };
       return;
     }
@@ -1119,7 +1156,7 @@ export const MobileGameCanvas: React.FC<MobileGameCanvasProps> = ({
 
       const crushDanger = sim.coyoteCrushTimer > 0 || (sim.overheadDangerCol && sim.overheadDangerDist <= 2.2);
       if (touchModeRef.current === 'GESTURES' && dy <= -upSwipePx && Math.abs(dy) > Math.abs(dx) * 1.2) {
-        if (sim.overheadDangerDist <= 4.5 || sim.coyoteCrushTimer > 0) {
+        if (sim.coyoteCrushTimer > 0 || (sim.overheadDangerDist <= 1.35 && sim.overheadStackedCount === 1)) {
           if (!g.airBrakeFired) {
             sim.triggerOverheadCounter();
             g.airBrakeFired = true;
@@ -1198,6 +1235,7 @@ export const MobileGameCanvas: React.FC<MobileGameCanvasProps> = ({
     if (g.mode === 'GRAPPLE_DRAG' && sim && !pausedRef.current && !sim.finished) {
       const gMode = computeBidirectionalGrappleMode(sim, g.anchorR, g.anchorC, dx, dy, g.cellSize);
       const fired = sim.triggerTetherAt(g.anchorR, g.anchorC, gMode);
+      setGrappleAimActive(false);
       triggerHaptic(fired ? 18 : 8, hapticsRef.current);
     } else if (g.mode === 'TURN_AIM' && sim && !pausedRef.current && !sim.finished) {
       if (dist < 12 && !g.lastTurnAim) {
@@ -1229,7 +1267,7 @@ export const MobileGameCanvas: React.FC<MobileGameCanvasProps> = ({
         Math.abs(dy) > Math.abs(dx) * 1.25 &&
         !g.airBrakeFired
       ) {
-        if (sim.overheadDangerDist <= 4.5 || sim.coyoteCrushTimer > 0) {
+        if (sim.coyoteCrushTimer > 0 || (sim.overheadDangerDist <= 1.35 && sim.overheadStackedCount === 1)) {
           const counterRes = sim.triggerOverheadCounter();
           if (counterRes === 'PERFECT' || counterRes === 'GUARD' || counterRes === 'DODGE') {
             triggerHaptic(18, hapticsRef.current);
@@ -2263,7 +2301,7 @@ export const MobileGameCanvas: React.FC<MobileGameCanvasProps> = ({
               onClick={() => setGrappleAimActive(false)}
               className="absolute bottom-2 inset-x-2 z-20 px-2.5 py-1 bg-[#082F49]/95 border border-[#38BDF8] text-[10px] font-pixel text-[#E0F2FE] flex items-center justify-between gap-2 cursor-pointer"
             >
-              <span className="truncate">⛓ MODO GARFIO: TOCA BLOQUE O ENEMIGO</span>
+              <span className="truncate">⛓ GARFIO: TOCA BLOQUE Y DESLIZA SIN SOLTAR</span>
               <span className="text-[#FACC15] shrink-0">CANCELAR ✕</span>
             </div>
           )}

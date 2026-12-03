@@ -280,15 +280,20 @@ function computeBidirectionalGrappleMode(
   cellSize: number
 ): GrappleMode {
   const dist = Math.hypot(dx, dy);
-  if (dist < Math.max(16, cellSize * 0.38)) return 'AUTO';
+  if (dist < Math.max(14, cellSize * 0.3)) return 'AUTO';
   const vx = targetC - sim.gridCol;
   const vy = targetR - sim.gridRow;
-  const vLen = Math.hypot(vx, vy) || 1;
+  const vLen = Math.hypot(vx, vy);
+  if (vLen < 0.01) {
+    if (dy <= -Math.max(14, cellSize * 0.34)) return 'ZIP_ONTOP';
+    if (dy >= Math.max(14, cellSize * 0.34)) return 'PULL_TO_FRONT';
+    return 'AUTO';
+  }
   const dot = (dx * vx + dy * vy) / (dist * vLen);
-  if (dot >= 0.25 || (dy <= -Math.max(18, cellSize * 0.42) && Math.abs(dy) >= Math.abs(dx) * 0.7)) {
+  if (dot >= 0.22 || (dy <= -Math.max(16, cellSize * 0.36) && Math.abs(dy) >= Math.abs(dx) * 0.65)) {
     return 'ZIP_ONTOP';
   }
-  if (dot <= -0.25) {
+  if (dot <= -0.22) {
     return 'PULL_TO_FRONT';
   }
   return 'AUTO';
@@ -458,17 +463,42 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   } | null>(null);
   const rmbDragPreviewRef = useRef<RmbDragPreview | null>(null);
   const grappleDragPreviewRef = useRef<GrappleDragPreview | null>(null);
+  const lmbGrappleDragRef = useRef<{
+    startX: number;
+    startY: number;
+    anchorR: number;
+    anchorC: number;
+    cellSize: number;
+  } | null>(null);
+  const suppressNextClickRef = useRef(false);
   const canvasFrameRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const clearDrag = () => {
       rmbDragRef.current = null;
       rmbDragPreviewRef.current = null;
+      lmbGrappleDragRef.current = null;
+      grappleDragPreviewRef.current = null;
     };
 
     const handleWindowMouseMove = (e: MouseEvent) => {
-      const drag = rmbDragRef.current;
       const sim = simRef.current;
+      const gDrag = lmbGrappleDragRef.current;
+      if (gDrag && sim && !pausedRef.current && !sim.finished) {
+        const dx = e.clientX - gDrag.startX;
+        const dy = e.clientY - gDrag.startY;
+        const gMode = computeBidirectionalGrappleMode(sim, gDrag.anchorR, gDrag.anchorC, dx, dy, gDrag.cellSize);
+        grappleDragPreviewRef.current = {
+          targetR: gDrag.anchorR,
+          targetC: gDrag.anchorC,
+          mode: gMode,
+          valid: true,
+          label: gMode === 'ZIP_ONTOP' ? 'ESCALAR / IR' : gMode === 'PULL_TO_FRONT' ? 'ATRAER' : 'DESLIZA ←/→',
+        };
+        return;
+      }
+
+      const drag = rmbDragRef.current;
       if (!drag || drag.fired || !sim || pausedRef.current || sim.finished) return;
 
       const dx = e.clientX - drag.startX;
@@ -497,6 +527,21 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     };
 
     const handleWindowMouseUp = (e: MouseEvent) => {
+      if (e.button === 0 && lmbGrappleDragRef.current) {
+        const gDrag = lmbGrappleDragRef.current;
+        const sim = simRef.current;
+        if (sim && !pausedRef.current && !sim.finished) {
+          const dx = e.clientX - gDrag.startX;
+          const dy = e.clientY - gDrag.startY;
+          const gMode = computeBidirectionalGrappleMode(sim, gDrag.anchorR, gDrag.anchorC, dx, dy, gDrag.cellSize);
+          sim.triggerTetherAt(gDrag.anchorR, gDrag.anchorC, gMode);
+          setGrappleAimActive(false);
+          suppressNextClickRef.current = true;
+        }
+        lmbGrappleDragRef.current = null;
+        grappleDragPreviewRef.current = null;
+        return;
+      }
       if (e.button !== 2) return;
       const drag = rmbDragRef.current;
       if (!drag) return;
@@ -810,7 +855,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         if (code === 'KeyG') {
           sim.triggerOperatorTactical();
         }
-        if (isCodeBoundToAction(kb, 'up', code) && (sim.overheadDangerDist <= 4.5 || sim.coyoteCrushTimer > 0)) {
+        if (isCodeBoundToAction(kb, 'up', code) && (sim.coyoteCrushTimer > 0 || (sim.overheadDangerDist <= 1.35 && sim.overheadStackedCount === 1))) {
           sim.triggerOverheadCounter();
         }
       }
@@ -1153,6 +1198,34 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
   const handleCanvasMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (pausedRef.current || summary) return;
+    if (e.button === 0 && (e.shiftKey || grappleAimRef.current)) {
+      const sim = simRef.current;
+      const hit = getCellFromPointer(e.clientX, e.clientY);
+      if (sim && hit) {
+        const targetCell = sim.getCell(hit.r, hit.c);
+        const hasEnemyAt = sim.enemies.entities.some(
+          (en) => Math.hypot(en.x - (hit.c + 0.5), en.y - 0.5 - (hit.r + 0.5)) <= 1.15
+        );
+        if (targetCell.state !== 'EMPTY' || hasEnemyAt) {
+          e.preventDefault();
+          lmbGrappleDragRef.current = {
+            startX: e.clientX,
+            startY: e.clientY,
+            anchorR: hit.r,
+            anchorC: hit.c,
+            cellSize: hit.cellSize,
+          };
+          grappleDragPreviewRef.current = {
+            targetR: hit.r,
+            targetC: hit.c,
+            mode: 'AUTO',
+            valid: true,
+            label: 'DESLIZA ←/→',
+          };
+          return;
+        }
+      }
+    }
     if (e.button === 1) {
       e.preventDefault();
       const sim = simRef.current;
@@ -1208,6 +1281,10 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   };
 
   const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (suppressNextClickRef.current) {
+      suppressNextClickRef.current = false;
+      return;
+    }
     if (performance.now() - lastTouchEndMsRef.current < 450) return;
     if (e.button !== 0 || pausedRef.current || summary) return;
     const sim = simRef.current;
@@ -1271,8 +1348,62 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       Math.hypot(touch.clientX - playerPos.x, touch.clientY - playerPos.y) <= Math.max(26, playerPos.cellSize * 0.68);
     clearTouchLongPress();
 
+    if (grappleAimRef.current && hit) {
+      const targetCell = sim.getCell(hit.r, hit.c);
+      const hasEnemyAt = sim.enemies.entities.some(
+        (en) => Math.hypot(en.x - (hit.c + 0.5), en.y - 0.5 - (hit.r + 0.5)) <= 1.15
+      );
+      if (targetCell.state !== 'EMPTY' || hasEnemyAt) {
+        rmbDragPreviewRef.current = null;
+        grappleDragPreviewRef.current = {
+          targetR: hit.r,
+          targetC: hit.c,
+          mode: 'AUTO',
+          valid: true,
+          label: 'DESLIZA ←/→',
+        };
+        canvasTouchRef.current = {
+          id: touch.identifier,
+          mode: 'GRAPPLE_DRAG',
+          startX: touch.clientX,
+          startY: touch.clientY,
+          startTime: performance.now(),
+          anchorR: hit.r,
+          anchorC: hit.c,
+          cellSize: hit.cellSize,
+          side: screenSide,
+          onCharacter: isOnCharacter,
+          fired: true,
+          airBrakeFired: false,
+          dashFlicked: false,
+          downDrillAnchorY: touch.clientY,
+          downDrillCount: 0,
+        };
+      } else {
+        setGrappleAimActive(false);
+        canvasTouchRef.current = {
+          id: touch.identifier,
+          mode: 'DONE',
+          startX: touch.clientX,
+          startY: touch.clientY,
+          startTime: performance.now(),
+          anchorR: hit.r,
+          anchorC: hit.c,
+          cellSize: hit.cellSize,
+          side: screenSide,
+          onCharacter: isOnCharacter,
+          fired: true,
+          airBrakeFired: false,
+          dashFlicked: false,
+          downDrillAnchorY: touch.clientY,
+          downDrillCount: 0,
+        };
+      }
+      return;
+    }
+
     if (hit && sim.getCell(hit.r, hit.c).state === 'IGNITING') {
-      sim.triggerForceDetonate();
+      if (!sim.detonateConnectedGroup(hit.r, hit.c)) sim.triggerForceDetonate();
       canvasTouchRef.current = {
         id: touch.identifier,
         mode: 'DONE',
@@ -1347,7 +1478,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           cur.anchorR = rT;
           cur.anchorC = cT;
           rmbDragPreviewRef.current = null;
-          grappleDragPreviewRef.current = { targetR: rT, targetC: cT, mode: 'AUTO', valid: true, label: 'GARFIO' };
+          grappleDragPreviewRef.current = { targetR: rT, targetC: cT, mode: 'AUTO', valid: true, label: 'DESLIZA ←/→' };
         }, 230);
       }
       return;
@@ -1431,7 +1562,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           cur.anchorR = rT;
           cur.anchorC = cT;
           rmbDragPreviewRef.current = null;
-          grappleDragPreviewRef.current = { targetR: rT, targetC: cT, mode: 'AUTO', valid: true, label: 'GARFIO' };
+          grappleDragPreviewRef.current = { targetR: rT, targetC: cT, mode: 'AUTO', valid: true, label: 'DESLIZA ←/→' };
         }, 230);
       }
     }
@@ -1485,7 +1616,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         targetC: g.anchorC,
         mode: gMode,
         valid: true,
-        label: gMode === 'ZIP_ONTOP' ? 'SUBIR' : gMode === 'PULL_TO_FRONT' ? 'ATRAER' : 'GARFIO',
+        label: gMode === 'ZIP_ONTOP' ? 'ESCALAR / IR' : gMode === 'PULL_TO_FRONT' ? 'ATRAER' : 'DESLIZA ←/→',
       };
       return;
     }
@@ -1596,6 +1727,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     if (g.mode === 'GRAPPLE_DRAG' && sim && !pausedRef.current && !sim.finished) {
       const gMode = computeBidirectionalGrappleMode(sim, g.anchorR, g.anchorC, dx, dy, g.cellSize);
       sim.triggerTetherAt(g.anchorR, g.anchorC, gMode);
+      setGrappleAimActive(false);
     } else if (g.mode === 'TURN_AIM' && sim && !pausedRef.current && !sim.finished) {
       if (dist < 12 && !g.lastTurnAim) {
         sim.flipFacingInPlace();
@@ -1615,7 +1747,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         sim.triggerStepMove(moveDir, true);
         lastFreeTapRef.current = { time: 0, side: 1, x: 0, y: 0 };
       } else if (touchModeRef.current === 'GESTURES' && dy <= -swipeStepPx && Math.abs(dy) > Math.abs(dx) * 1.25 && !g.airBrakeFired) {
-        if (sim.overheadDangerDist <= 4.5 || sim.coyoteCrushTimer > 0) {
+        if (sim.coyoteCrushTimer > 0 || (sim.overheadDangerDist <= 1.35 && sim.overheadStackedCount === 1)) {
           sim.triggerOverheadCounter();
         } else if (sim.playerState !== 'falling') {
           if (sim.canClimbStep(sim.facing, true)) {
@@ -3420,7 +3552,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                     }
                     setHudInfoBanner(null);
                   }}
-                  title="Garfio Cinético [T], clic central o Shift+Clic: engarfia roca densa, escala repisas o extrae bloque bajo pies a un hueco seguro."
+                  title="Garfio Cinético [T] o Shift+Arrastrar: selecciona bloque y desliza hacia él para subir/ir delante o hacia el piloto para atraerlo."
                   className={`relative overflow-hidden pixel-btn px-2 py-1.5 font-pixel text-[9px] shrink-0 cursor-pointer ${
                     grappleAimActive
                       ? 'border-[#FACC15] bg-[#1E1A0E] text-[#FACC15] animate-pulse'

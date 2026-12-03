@@ -638,8 +638,8 @@ export const TacticalGuideModal: React.FC<TacticalGuideModalProps> = ({
                   <p className="mt-1">El borde rojo parpadea cuando una columna suelta está a punto de caer sobre tu cabeza. La línea dorada marca tu mejor profundidad.</p>
                 </div>
                 <div className="p-3 bg-[#0E1017] border border-[#38BDF8]/40">
-                  <div className="font-pixel text-[9px] text-[#38BDF8]">⛓ GARFIO CINÉTICO Y PITONES</div>
-                  <p className="mt-1">Ancla solo en roca consistente (grava, esponja, gas y ácido fallan). Permite escalar repisas, atraer cápsulas O₂ o extraer el bloque bajo tus pies a un hueco seguro sin catapultarte.</p>
+                  <div className="font-pixel text-[9px] text-[#38BDF8]">⛓ GARFIO BIDIRECCIONAL Y PITONES</div>
+                  <p className="mt-1">Selecciona un bloque al alcance (pulsando ⛓ GARFIO + tocar o manteniendo 0,25s) y <strong>sin soltar</strong> desliza: <strong>hacia el piloto</strong> para atraer el bloque justo delante de ti, o <strong>hacia el bloque / arriba</strong> para subir encima (o colocarte justo delante si el techo está ocupado). En roca inestable/gas/ácido el anclaje falla.</p>
                 </div>
               </div>
             </div>
@@ -666,8 +666,8 @@ export const TacticalGuideModal: React.FC<TacticalGuideModalProps> = ({
                     <p className="mt-1">Pulsa dos veces rápido a izquierda o derecha en aire para carrera continua o usa el botón DASH.</p>
                   </div>
                   <div className="p-3 bg-[#0E1017] border border-[#38BDF8]/40">
-                    <div className="font-pixel text-[9px] text-[#38BDF8]">⛓ GARFIO GESTUAL Y ESCALADA</div>
-                    <p className="mt-1">Mantén pulsado (0,3s) sobre cualquier bloque/enemigo o pulsa ⛓ GARFIO + toque para lanzar el garfio. Desliza ↑ y mantén junto a un muro para escalar con pitones; desliza ←/→ y mantén para caminar.</p>
+                    <div className="font-pixel text-[9px] text-[#38BDF8]">⛓ GARFIO BIDIRECCIONAL Y ESCALADA</div>
+                    <p className="mt-1">Pulsa ⛓ GARFIO y toca un bloque (o mantén 0,25s sobre él); <strong>sin levantar el dedo</strong>, desliza <strong>hacia el piloto</strong> para atraerlo o <strong>hacia el bloque / ↑</strong> para subir encima (o posicionarte justo delante si arriba no hay hueco). Desliza ↑ junto a un muro para escalar con pitones.</p>
                   </div>
                 </div>
               ) : (
@@ -685,8 +685,8 @@ export const TacticalGuideModal: React.FC<TacticalGuideModalProps> = ({
                     <p className="mt-1">Pulsa <kbd className="px-1 bg-[#1C1D26] border border-[#3F4354]">{dashKey}</kbd> para atravesar peligros o frenar una caída larga antes del impacto.</p>
                   </div>
                   <div className="p-3 bg-[#0E1017] border border-[#232530]">
-                    <div className="font-pixel text-[9px] text-[#A3E635]">⛓ GARFIO CINÉTICO [T] / SHIFT+CLIC</div>
-                    <p className="mt-1">Dispara el anclaje hacia bloques en altura para remontar verticalmente, atraer menas sueltas o aturdir hostiles cercanos.</p>
+                    <div className="font-pixel text-[9px] text-[#A3E635]">⛓ GARFIO BIDIRECCIONAL [T] / SHIFT+ARRASTRAR</div>
+                    <p className="mt-1">Con botón ⛓ GARFIO o Shift+clic en un bloque al alcance y deslizando sin soltar: hacia el piloto lo atrae delante de ti; hacia el bloque / arriba sube encima o te sitúa justo delante si no hay espacio arriba.</p>
                   </div>
                 </div>
               )}
@@ -696,13 +696,13 @@ export const TacticalGuideModal: React.FC<TacticalGuideModalProps> = ({
           {tab === 'COUNTER' && (
             <div className="space-y-2.5 text-xs text-[#E4E4E7] leading-relaxed">
               <p className="text-[#FACC15] font-semibold">
-                Cuando un bloque o columna cae encima de tu Exo-Rig dispones de una ventana de supervivencia táctica:
+                El Parry aéreo exige precisión milimétrica y solo funciona contra bloques individuales:
               </p>
               <ul className="space-y-2 text-[11px] list-disc pl-4">
-                <li><strong className="text-white">Contraataque en tiempo real:</strong> pulsa W / ↑ o ESPACIO (o desliza hacia arriba en móvil) justo cuando aparezca el aviso rojo superior.</li>
-                <li><strong className="text-[#A3E635]">Parry Perfecto:</strong> sincroniza el golpe exacto al impacto y pulverizas el bloque enemigo sin daño + recargas Dash e Overdrive.</li>
-                <li><strong className="text-[#38BDF8]">Escudos y Roca Pómez:</strong> un Escudo Cinético absorbe aplastamientos automáticamente, y caer sobre Roca Pómez amortigua el daño de altura (+6% O₂).</li>
-                <li><strong className="text-[#F97316]">Módulos de Supervivencia:</strong> busca Quiebrabloques o Propulsión de Escape en las Cámaras de Brecha para ampliar tu ventana de parry.</li>
+                <li><strong className="text-white">Parry en el contacto exacto (1 bloque):</strong> si cae un solo bloque independiente (o varios cayendo de uno en uno con espacio), pulsa W / ↑ o ESPACIO (o desliza ↑ en móvil) en los milisegundos exactos del impacto (aviso dorado/rojo <strong className="text-[#FACC15]">▲ PARRY!</strong>) para destruirlo. Si pulsas demasiado pronto o tarde, morirás aplastado.</li>
+                <li><strong className="text-[#F43F5E]">✖ Derrumbe múltiple (2 o más bloques apilados = LETAL):</strong> si caen 2 o más bloques juntos apilados en tu columna, es imparable: no existe Parry y aplasta al instante. Usa desplazamiento lateral o Dash antes de que caigan.</li>
+                <li><strong className="text-[#38BDF8]">Escudos y Roca Pómez:</strong> un Escudo Cinético absorbe aplastamientos de bloques simples, y caer sobre Roca Pómez amortigua el daño de altura (+6% O₂).</li>
+                <li><strong className="text-[#F97316]">Módulos de Supervivencia:</strong> busca Quiebrabloques o Propulsión de Escape en las Cámaras de Brecha para ampliar ligeramente tu margen en milisegundos.</li>
               </ul>
             </div>
           )}

@@ -1464,12 +1464,17 @@ export function renderSimulation(
       const wx = Math.round(worldColToVX(dc.col, leftWorldCol));
       const laneBottom = isPlayerLane ? Math.max(0, playerVY - 16) : Math.max(28, playerVY + 8);
       if (isPlayerLane) {
-        const perfectSweetSpot = sim.overheadDangerDist <= 1.25;
-        v.fillStyle = perfectSweetSpot
-          ? 'rgba(250, 204, 21, 0.28)'
-          : blink
-            ? 'rgba(225, 29, 72, 0.24)'
-            : 'rgba(245, 158, 11, 0.14)';
+        const isLethalStack = sim.overheadStackedCount >= 2;
+        const perfectSweetSpot = !isLethalStack && (sim.coyoteCrushTimer > 0 || (sim.overheadStackedCount === 1 && sim.overheadDangerDist <= 0.85));
+        v.fillStyle = isLethalStack
+          ? blink
+            ? 'rgba(225, 29, 72, 0.34)'
+            : 'rgba(225, 29, 72, 0.18)'
+          : perfectSweetSpot
+            ? 'rgba(250, 204, 21, 0.30)'
+            : blink
+              ? 'rgba(225, 29, 72, 0.24)'
+              : 'rgba(245, 158, 11, 0.14)';
         v.fillRect(wx + 2, 0, VIRTUAL_CELL - 4, laneBottom);
       } else {
         v.fillStyle = dc.isFalling
@@ -1492,17 +1497,34 @@ export function renderSimulation(
       }
     }
     if (sim.overheadDangerCol && sim.overheadDangerDist <= 4.5 && sim.overheadCounterCooldown === 0) {
-      const closeFalling = sim.overheadDangerDist <= 2.35;
-      const perfectSweetSpot = sim.overheadDangerDist <= 1.25;
-      const ringCol = perfectSweetSpot ? '#FACC15' : closeFalling ? '#FFFFFF' : '#38BDF8';
-      drawPixelText(
-        v,
-        perfectSweetSpot ? '▲ PARRY!' : closeFalling ? '▲ [W/↑]' : '▲',
-        playerVX,
-        Math.max(18, playerVY - 24),
-        ringCol,
-        { align: 'center', scale: 1 }
-      );
+      if (sim.overheadStackedCount >= 2) {
+        drawPixelText(
+          v,
+          '✖ DERRUMBE!',
+          playerVX,
+          Math.max(18, playerVY - 24),
+          blink ? '#FFFFFF' : '#F43F5E',
+          { align: 'center', scale: 1 }
+        );
+      } else if (sim.coyoteCrushTimer > 0 || (sim.overheadStackedCount === 1 && sim.overheadDangerDist <= 0.85)) {
+        drawPixelText(
+          v,
+          '▲ PARRY!',
+          playerVX,
+          Math.max(18, playerVY - 24),
+          sim.coyoteCrushTimer > 0 ? '#F43F5E' : '#FACC15',
+          { align: 'center', scale: 1 }
+        );
+      } else {
+        drawPixelText(
+          v,
+          '▲',
+          playerVX,
+          Math.max(18, playerVY - 24),
+          '#38BDF8',
+          { align: 'center', scale: 1 }
+        );
+      }
     }
   }
 
@@ -1744,13 +1766,19 @@ export function renderSimulation(
     const col = isPull ? '#FACC15' : '#38BDF8';
     drawPixelReticle(v, gx, gy, col);
     if (isZip) {
-      const destX = bx;
-      const destY = Math.round((grapplePreview.targetR - 0.5 - topWorldRow) * VIRTUAL_CELL);
+      const topBlocked = sim.getCell(grapplePreview.targetR - 1, grapplePreview.targetC).state !== 'EMPTY';
+      const approachSide = Math.sign(pCol - grapplePreview.targetC) || -sim.facing;
+      const destX = topBlocked
+        ? Math.round(worldColToVX(grapplePreview.targetC + approachSide + 0.5, leftWorldCol))
+        : bx;
+      const destY = topBlocked
+        ? by
+        : Math.round((grapplePreview.targetR - 0.5 - topWorldRow) * VIRTUAL_CELL);
       drawPixelLine(v, bx, by, destX, destY, '#09090B', 4);
       drawPixelLine(v, bx, by, destX, destY, '#38BDF8', 2);
       v.fillStyle = '#FFFFFF';
       v.fillRect(destX - 3, destY - 2, 6, 3);
-      drawPixelText(v, grapplePreview.label || 'SUBIR', Math.max(24, Math.min(VIRTUAL_W - 44, bx)), Math.max(10, destY - 8), '#38BDF8', { outline: '#09090B', align: 'center' });
+      drawPixelText(v, grapplePreview.label || 'ESCALAR / IR', Math.max(24, Math.min(VIRTUAL_W - 44, bx)), Math.max(10, destY - 8), '#38BDF8', { outline: '#09090B', align: 'center' });
     } else if (isPull) {
       const pcx = Math.round(worldColToVX(pCol + Math.sign(grapplePreview.targetC - pCol || sim.facing) * 0.9 + 0.5, leftWorldCol));
       const pcy = Math.round((pRow + 0.5 - topWorldRow) * VIRTUAL_CELL);
@@ -1760,7 +1788,7 @@ export function renderSimulation(
       v.fillRect(pcx - 2, pcy - 2, 5, 5);
       drawPixelText(v, grapplePreview.label || 'ATRAER', Math.max(24, Math.min(VIRTUAL_W - 44, bx)), Math.max(10, by - 12), '#FACC15', { outline: '#09090B', align: 'center' });
     } else {
-      drawPixelText(v, grapplePreview.label || 'GARFIO', Math.max(24, Math.min(VIRTUAL_W - 44, bx)), Math.max(10, by - 12), '#E4E4E7', { outline: '#09090B', align: 'center' });
+      drawPixelText(v, grapplePreview.label || 'DESLIZA ←/→', Math.max(24, Math.min(VIRTUAL_W - 44, bx)), Math.max(10, by - 12), '#E4E4E7', { outline: '#09090B', align: 'center' });
     }
   }
 
@@ -2911,14 +2939,10 @@ function drawPlayer(
     }
   }
 
-  // 3. Coyote Crush Shield Dome + Overhead Counter Guard Arc
-  if (sim.coyoteCrushTimer > 0) {
-    const parryCol = Math.floor(timeSec * 24) % 2 === 0 ? '#FFFFFF' : '#38BDF8';
+  // 3. Coyote Crush Shield Dome
+  if (sim.coyoteCrushTimer > 0 && sim.overheadStackedCount <= 1) {
+    const parryCol = Math.floor(timeSec * 24) % 2 === 0 ? '#FFFFFF' : '#FACC15';
     drawPixelCircle(ctx, cx, cy - 2, 16, parryCol, 2);
-    drawPixelText(vSafe(ctx), 'W+Q/E', cx, cy - 25, '#FFFFFF', { align: 'center', scale: 1 });
-  } else if (sim.overheadGuardTimer > 0) {
-    drawPixelLine(ctx, cx - 10, cy - 15, cx, cy - 19, '#38BDF8', 2);
-    drawPixelLine(ctx, cx, cy - 19, cx + 10, cy - 15, '#FFFFFF', 2);
   }
 
   ctx.save();
