@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Keyboard, RotateCcw, SlidersHorizontal, Smartphone, Sparkles, Volume2, X } from 'lucide-react';
 import {
+  GEMINI_MODEL_PRESETS,
   GeminiAiConfig,
   loadGeminiConfig,
   saveGeminiConfig,
@@ -50,8 +51,9 @@ export const ControlsModal: React.FC<ControlsModalProps> = ({
   const [listening, setListening] = useState<{ action: ControlAction; slot: 0 | 1 } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [geminiCfg, setGeminiCfg] = useState<GeminiAiConfig>(() => loadGeminiConfig());
-  const [geminiTestStatus, setGeminiTestStatus] = useState<string | null>(null);
+  const [geminiTestStatus, setGeminiTestStatus] = useState<{ ok: boolean; message: string } | null>(null);
   const [geminiTesting, setGeminiTesting] = useState(false);
+  const [detectedModels, setDetectedModels] = useState<string[]>([]);
 
   const updateGemini = (patch: Partial<GeminiAiConfig>) => {
     const next = saveGeminiConfig(patch);
@@ -721,18 +723,35 @@ export const ControlsModal: React.FC<ControlsModalProps> = ({
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      soundEngine.playUiClick();
-                      updateGemini({
-                        model: geminiCfg.model === 'gemini-2.5-flash' ? 'gemini-2.5-flash-lite' : 'gemini-2.5-flash',
-                      });
-                    }}
-                    className="pixel-btn px-2.5 py-1 font-pixel text-[9px] text-[#38BDF8] cursor-pointer"
-                  >
-                    MODELO: {geminiCfg.model}
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className="font-pixel text-[9px] text-[#A1A1AA]">MODELO:</label>
+                    <select
+                      value={geminiCfg.model}
+                      onChange={(e) => {
+                        soundEngine.playUiClick();
+                        updateGemini({ model: e.target.value });
+                      }}
+                      className="px-2 py-1 bg-[#09090B] border border-[#2B2D38] font-mono text-[11px] text-[#38BDF8] outline-none focus:border-[#C084FC] cursor-pointer"
+                    >
+                      {Array.from(
+                        new Set([
+                          'auto',
+                          ...detectedModels,
+                          ...GEMINI_MODEL_PRESETS.filter((m) => m !== 'auto'),
+                          ...(geminiCfg.model && geminiCfg.model !== 'auto' ? [geminiCfg.model] : []),
+                        ])
+                      ).map((m) => (
+                        <option key={m} value={m}>
+                          {m === 'auto' ? 'AUTO (detectar mejor)' : m}
+                        </option>
+                      ))}
+                    </select>
+                    {geminiCfg.model === 'auto' && geminiCfg.resolvedModel && (
+                      <span className="font-mono text-[10px] text-[#A3E635]">
+                        Activo: {geminiCfg.resolvedModel}
+                      </span>
+                    )}
+                  </div>
                   <button
                     type="button"
                     disabled={geminiTesting}
@@ -740,7 +759,11 @@ export const ControlsModal: React.FC<ControlsModalProps> = ({
                       soundEngine.playUiClick();
                       setGeminiTesting(true);
                       const res = await testGeminiConnection(geminiCfg);
-                      setGeminiTestStatus(res.message);
+                      if (res.availableModels && res.availableModels.length > 0) {
+                        setDetectedModels(res.availableModels);
+                      }
+                      setGeminiCfg(loadGeminiConfig());
+                      setGeminiTestStatus({ ok: res.ok, message: res.message });
                       setGeminiTesting(false);
                     }}
                     className="pixel-btn px-3 py-1 border border-[#C084FC] font-pixel text-[9px] text-[#C084FC] cursor-pointer disabled:opacity-50"
@@ -749,8 +772,12 @@ export const ControlsModal: React.FC<ControlsModalProps> = ({
                   </button>
                 </div>
                 {geminiTestStatus && (
-                  <div className="text-[11px] font-mono text-[#E4E4E7] border-t border-[#262834] pt-2">
-                    {geminiTestStatus}
+                  <div
+                    className={`text-[11px] font-mono border-t border-[#262834] pt-2 ${
+                      geminiTestStatus.ok ? 'text-[#A3E635]' : 'text-[#FB7185]'
+                    }`}
+                  >
+                    {geminiTestStatus.message}
                   </div>
                 )}
               </div>
