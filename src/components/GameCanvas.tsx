@@ -2934,6 +2934,13 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                                 ? 'Descenso Completado'
                                 : `Señal perdida a ${summary.depthMeters}m`}
                         </h2>
+                        <div className="flex flex-wrap items-center gap-2 mt-1.5 font-mono text-[11px] text-[#A1A1AA]">
+                          {summary.deathDetail && (
+                            <span className="text-[#FDA4AF]">Impacto: {summary.deathDetail}</span>
+                          )}
+                          {summary.deathDetail && <span>·</span>}
+                          <span>Semilla: {summary.seed}</span>
+                        </div>
                       </div>
 
                       <div className="grid grid-cols-2 gap-3.5 py-3.5 border-y-2 border-[#232530] font-mono tabular-nums">

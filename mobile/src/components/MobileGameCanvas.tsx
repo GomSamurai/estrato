@@ -1999,6 +1999,13 @@ export const MobileGameCanvas: React.FC<MobileGameCanvasProps> = ({
                     <h2 className="font-display text-3xl font-bold text-white">
                       {summary.victory ? 'Expedición Completada' : 'Fin del Descenso'}
                     </h2>
+                    <div className="flex flex-wrap items-center gap-2 mt-1 font-mono text-[10px] text-[#A1A1AA]">
+                      {summary.deathDetail && (
+                        <span className="text-[#FDA4AF]">Impacto: {summary.deathDetail}</span>
+                      )}
+                      {summary.deathDetail && <span>·</span>}
+                      <span>Semilla: {summary.seed}</span>
+                    </div>
                   </div>
 
                   <div className="grid grid-cols-2 gap-2.5 py-2.5 border-y border-[#232530] text-xs font-mono">

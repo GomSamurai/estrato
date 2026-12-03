@@ -805,6 +805,7 @@ export interface RunSummary {
   victory: boolean;
   secretEnding: boolean;
   causeOfDeath: 'APLASTAMIENTO' | 'ASFIXIA' | 'SINGULARIDAD' | 'VICTORIA';
+  deathDetail?: string;
   depthMeters: number;
   durationSeconds: number;
   maxChain: number;
@@ -914,7 +915,7 @@ export const ORIENT_THRESHOLD_FRAMES = 4;
 export const CLIMB_HOLD_FRAMES = 7; // ~0.12s
 export const SWAP_DURATION_FRAMES = 4; // 66ms
 export const INPUT_BUFFER_FRAMES = 5;
-export const COYOTE_CRUSH_FRAMES = 13; // ~216ms skill anti-crush window
+export const COYOTE_CRUSH_FRAMES = 20; // ~333ms skill anti-crush window
 export const IGNITE_FUSE_FRAMES = [72, 57, 45, 33]; // 1.20 -> 0.95 -> 0.75 -> 0.55s
 export const DETONATING_FRAMES = 6;
 export const FALL_SPEED_NORMAL = 18; // cells/s

@@ -1231,6 +1231,21 @@ export function renderSimulation(
           v.fillRect(ix, iy, 2, drawH);
           v.fillRect(ix + drawW - 2, iy, 2, drawH);
         }
+        if (cell.kind !== 'OXYGEN' && cell.kind !== 'EXTRACTION_TUBE') {
+          let landRow = Math.min(endR, r + 12);
+          for (let fr = r + 1; fr <= Math.min(endR, r + 14); fr++) {
+            const belowCell = sim.getCell(fr, c);
+            if (belowCell.state !== 'EMPTY' && belowCell.state !== 'FALLING') {
+              landRow = fr;
+              break;
+            }
+          }
+          const landY = Math.round((landRow - topWorldRow) * VIRTUAL_CELL) - 2;
+          if (landY > iy + drawH - 2 && landY < vH) {
+            v.fillStyle = fastAnim4 % 2 === 0 ? 'rgba(244, 63, 94, 0.78)' : 'rgba(250, 204, 21, 0.78)';
+            v.fillRect(ix + 2, landY, drawW - 4, 2);
+          }
+        }
       }
 
       if (hitFlash) {
@@ -1437,20 +1452,46 @@ export function renderSimulation(
   const pRow = Math.max(0, sim.gridRow);
   const pCol = Math.max(0, Math.min(GRID_COLS - 1, sim.gridCol));
 
-  // Overhead Danger Collapse Column Warning ([!] + Timing Chevron Counter Cue)
-  if (sim.overheadDangerCol && !sim.finished) {
-    const wx = Math.round(worldColToVX(pCol, leftWorldCol));
+  // Overhead Danger Collapse Column Telegraphs (player column + adjacent fall lanes + off-screen incoming badges)
+  if (!sim.finished && sim.dangerCols.length > 0) {
     const blink = fastAnim4 % 2 === 0;
-    const closeFalling = sim.overheadDangerDist <= 2.35;
-    const perfectSweetSpot = sim.overheadDangerDist <= 1.25;
-    v.fillStyle = perfectSweetSpot
-      ? 'rgba(250, 204, 21, 0.28)'
-      : blink
-        ? 'rgba(225, 29, 72, 0.22)'
-        : 'rgba(245, 158, 11, 0.12)';
-    v.fillRect(wx + 2, 0, VIRTUAL_CELL - 4, Math.max(0, playerVY - 16));
-    drawPixelText(v, '!', wx + 12, 6, blink ? '#FFFFFF' : '#F43F5E', { align: 'center', scale: 2 });
-    if (sim.overheadDangerDist <= 4.5 && sim.overheadCounterCooldown === 0) {
+    for (const dc of sim.dangerCols) {
+      if (dc.col + 1 < leftWorldCol || dc.col > leftWorldCol + VISIBLE_COLS) continue;
+      const isPlayerLane = dc.col === pCol;
+      if (!isPlayerLane && Math.abs(dc.col - pCol) > 2 && !dc.isFalling) continue;
+      const wx = Math.round(worldColToVX(dc.col, leftWorldCol));
+      const laneBottom = isPlayerLane ? Math.max(0, playerVY - 16) : Math.max(28, playerVY + 8);
+      if (isPlayerLane) {
+        const perfectSweetSpot = sim.overheadDangerDist <= 1.25;
+        v.fillStyle = perfectSweetSpot
+          ? 'rgba(250, 204, 21, 0.28)'
+          : blink
+            ? 'rgba(225, 29, 72, 0.24)'
+            : 'rgba(245, 158, 11, 0.14)';
+        v.fillRect(wx + 2, 0, VIRTUAL_CELL - 4, laneBottom);
+      } else {
+        v.fillStyle = dc.isFalling
+          ? blink
+            ? 'rgba(244, 63, 94, 0.16)'
+            : 'rgba(251, 146, 60, 0.08)'
+          : 'rgba(245, 158, 11, 0.07)';
+        v.fillRect(wx + 4, 0, VIRTUAL_CELL - 8, laneBottom);
+      }
+      if (dc.isFalling || isPlayerLane) {
+        const mark = dc.offscreen && dc.isFalling ? '▼!' : '!';
+        drawPixelText(
+          v,
+          mark,
+          wx + 12,
+          dc.offscreen ? 22 : 6,
+          blink ? '#FFFFFF' : isPlayerLane || dc.isFalling ? '#F43F5E' : '#FACC15',
+          { align: 'center', scale: dc.offscreen ? 1 : isPlayerLane ? 2 : 1 }
+        );
+      }
+    }
+    if (sim.overheadDangerCol && sim.overheadDangerDist <= 4.5 && sim.overheadCounterCooldown === 0) {
+      const closeFalling = sim.overheadDangerDist <= 2.35;
+      const perfectSweetSpot = sim.overheadDangerDist <= 1.25;
       const ringCol = perfectSweetSpot ? '#FACC15' : closeFalling ? '#FFFFFF' : '#38BDF8';
       drawPixelText(
         v,

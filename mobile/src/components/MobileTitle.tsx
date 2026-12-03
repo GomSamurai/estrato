@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { BookOpen, ChevronDown, ChevronUp, Lock, Settings, Shuffle, SlidersHorizontal, Volume2, VolumeX } from 'lucide-react';
+import { BookOpen, ChevronDown, ChevronUp, Lock, Settings, Shuffle, SlidersHorizontal, Unlock, Volume2, VolumeX } from 'lucide-react';
 import { CHASSIS_LIST, STRATA } from '../../../src/data/catalog';
 import { GADGETS, RELICS, TRIAL_DEFS } from '../../../src/data/crafting';
 import { getReconstructionCost } from '../../../src/data/elevators';
@@ -20,6 +20,8 @@ interface MobileTitleProps {
   seed: string;
   onChangeSeed: (s: string) => void;
   onRandomSeed: () => void;
+  seedLocked?: boolean;
+  onToggleSeedLock?: () => void;
   isDaily: boolean;
   onToggleDaily: () => void;
   ascension: number;
@@ -112,6 +114,8 @@ export const MobileTitle: React.FC<MobileTitleProps> = ({
   seed,
   onChangeSeed,
   onRandomSeed,
+  seedLocked = false,
+  onToggleSeedLock,
   isDaily,
   onToggleDaily,
   ascension,
@@ -445,7 +449,7 @@ export const MobileTitle: React.FC<MobileTitleProps> = ({
           >
             <span className="flex items-center gap-1.5">
               <SlidersHorizontal className="w-3.5 h-3.5 text-[#38BDF8]" />
-              Opciones de Pozo ({isDaily ? 'DIARIA' : seed})
+              Opciones de Pozo ({isDaily ? 'DIARIA' : seedLocked ? `FIJA · ${seed}` : 'SEMILLA ALEATORIA'})
             </span>
             {showAdvanced ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
           </button>
@@ -469,6 +473,19 @@ export const MobileTitle: React.FC<MobileTitleProps> = ({
                 >
                   <Shuffle className="w-3.5 h-3.5" />
                 </button>
+                {onToggleSeedLock && (
+                  <button
+                    type="button"
+                    disabled={isDaily}
+                    onClick={tapFeedback(onToggleSeedLock)}
+                    className={`px-2 py-1.5 border-2 font-pixel text-[9px] cursor-pointer flex items-center gap-1 ${
+                      seedLocked ? 'border-[#38BDF8] bg-[#0F1B26] text-[#38BDF8]' : 'border-[#2B2D38] text-[#A1A1AA]'
+                    }`}
+                  >
+                    {seedLocked ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3" />}
+                    {seedLocked ? 'Fija' : 'Aleat.'}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={tapFeedback(onToggleDaily)}
@@ -478,6 +495,13 @@ export const MobileTitle: React.FC<MobileTitleProps> = ({
                 >
                   Diaria
                 </button>
+              </div>
+              <div className="font-mono text-[10px] text-[#71717A]">
+                {isDaily
+                  ? 'Semilla diaria global activa.'
+                  : seedLocked
+                    ? `Semilla fijada (${seed}). Desactívala para generar mapas distintos.`
+                    : 'Cada partida nueva genera una semilla y bloques distintos.'}
               </div>
 
               {mode === 'CAMPAIGN' && (

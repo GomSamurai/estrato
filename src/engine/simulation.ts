@@ -518,6 +518,8 @@ export class EstratoSimulation {
   public tacticalMaxCooldown = 780;
   public overheadGuardTimer = 0;
   public overheadDangerDist = 99;
+  public dangerCols: { col: number; dist: number; isFalling: boolean; offscreen: boolean }[] = [];
+  public lastCrushInfo: string | null = null;
   public overheadCounterHeat = 0;
   public overheadCounterCooldown = 0;
   private overheadHeatDecayTimer = 0;
@@ -715,6 +717,13 @@ export class EstratoSimulation {
     }
 
     this.generateRowsUpTo(baseSpawnRow + 40);
+    // Guarantee clean non-gravel safe headroom at spawn
+    for (let r = baseSpawnRow; r <= baseSpawnRow + 3; r++) {
+      for (let c = Math.max(0, CENTER_COL - 1); c <= Math.min(GRID_COLS - 1, CENTER_COL + 1); c++) {
+        const cur = this.getCell(r, c);
+        if (cur.state !== 'EMPTY') this.setCell(r, c, makeEmptyCell());
+      }
+    }
     this.recomputeClustersAndSupport();
 
     if (config.mode !== 'CAMPAIGN' || startRow > 0) {
@@ -3484,6 +3493,7 @@ export class EstratoSimulation {
 
         // STRICT INVARIANT: Only crush if that exact tracked falling block physically overlaps player hitbox!
         if (this.isBlockPhysicallyContactingPlayer(cr, cc, trackedCell)) {
+          this.lastCrushInfo = this.getBlockCrushLabel(trackedCell.kind);
           this.handlePlayerCrushed();
           if (this.finished) return false;
         }
@@ -3637,22 +3647,37 @@ export class EstratoSimulation {
       this.artifactNearby = foundNearby;
     }
 
-    // Overhead danger column check (WOBBLE or FALLING directly above player)
+    // Overhead danger column check across full shaft (WOBBLE or FALLING above player, incl. off-screen incoming rock)
     const pRow = Math.max(0, Math.floor(this.py - 0.45));
     const pCol = Math.max(0, Math.min(GRID_COLS - 1, this.gridCol));
     let dangerCol = false;
     let minFallingDist = this.coyoteCrushTimer > 0 ? 0 : 99;
-    const topDangerR = Math.max(this.minPrunedRow, pRow - 10);
+    const topDangerR = Math.max(this.minPrunedRow, pRow - 18);
+    const colHazards = new Map<number, { col: number; dist: number; isFalling: boolean; offscreen: boolean }>();
     for (let rr = topDangerR; rr < pRow; rr++) {
-      const c = this.getCell(rr, pCol);
-      if (c.state === 'WOBBLE' || c.state === 'FALLING') {
-        dangerCol = true;
-        if (c.state === 'FALLING') {
-          const gap = Math.max(0, pRow - (rr + c.fallOffset));
-          if (gap < minFallingDist) minFallingDist = gap;
+      for (let cc = 0; cc < GRID_COLS; cc++) {
+        const c = this.getCell(rr, cc);
+        if (c.state === 'WOBBLE' || this.isLethalFallingBlock(c)) {
+          const isFall = c.state === 'FALLING';
+          const gap = isFall ? Math.max(0, pRow - (rr + (c.fallOffset || 0))) : Math.max(0.5, pRow - rr);
+          const offscreen = rr < Math.floor(this.cameraRow) - 7;
+          const prev = colHazards.get(cc);
+          if (!prev || gap < prev.dist || (isFall && !prev.isFalling)) {
+            colHazards.set(cc, {
+              col: cc,
+              dist: prev ? Math.min(prev.dist, gap) : gap,
+              isFalling: Boolean(prev?.isFalling || isFall),
+              offscreen: Boolean(prev?.offscreen || offscreen),
+            });
+          }
+          if (cc === pCol) {
+            dangerCol = true;
+            if (isFall && gap < minFallingDist) minFallingDist = gap;
+          }
         }
       }
     }
+    this.dangerCols = Array.from(colHazards.values());
     this.overheadDangerCol = dangerCol;
     this.overheadDangerDist = minFallingDist;
 
@@ -3908,10 +3933,12 @@ export class EstratoSimulation {
           this.cryoHazardTick++;
           if (this.cryoHazardTick % 24 === 0) {
             for (const col of hz.targetCols) {
-              const dropR = Math.max(this.minPrunedRow + 1, Math.floor(this.py) - 8);
+              const dropR = Math.max(this.minPrunedRow + 1, Math.floor(this.py) - 6);
               if (this.getCell(dropR, col).state === 'EMPTY') {
                 const shard = makeEmptyCell();
-                shard.state = 'FALLING';
+                shard.state = 'WOBBLE';
+                shard.wobbleTimer = 0;
+                shard.wobbleMax = 24;
                 shard.kind = 'CRYSTAL';
                 shard.color = col % Math.max(1, stratum.colorCount);
                 shard.hp = 1;
@@ -8021,6 +8048,7 @@ export class EstratoSimulation {
           this.coyoteCrushTimer = this.getEffectiveParryFrames();
           this.coyoteCrushCellPos = { r, c };
           cell.crushWarnFrames = this.coyoteCrushTimer;
+          if (this.cinematicSlowMoEnabled) this.timeScale = Math.min(this.timeScale, 0.55);
           soundEngine.playParryTension();
           continue;
         }
@@ -8041,6 +8069,37 @@ export class EstratoSimulation {
           let stepsMoved = 0;
           while (cell.fallOffset >= 1 && stepsMoved < 2) {
             const nextR = curRowIdx + 1;
+            // Intercept fast-falling block right BEFORE stepping into player's body row!
+            if (
+              c === pCol &&
+              Math.abs(this.px - c) < 0.4 &&
+              nextR === pRow &&
+              this.isLethalFallingBlock(cell) &&
+              this.coyoteCrushTimer === 0 &&
+              this.invulnTimer === 0
+            ) {
+              if (
+                this.overheadGuardTimer > 0 &&
+                cell.kind !== 'RIVET' &&
+                cell.kind !== 'MONOLITH' &&
+                cell.kind !== 'BEDROCK' &&
+                cell.kind !== 'BREACH_SEAL' &&
+                cell.kind !== 'BIFURCATION_SEAL'
+              ) {
+                this.overheadGuardTimer = 0;
+                const o2Cost = this.overdriveTimer > 0 ? 0 : this.hasModule('BAL_OVERHEAD_BREAKER') ? 3 : 6;
+                if (o2Cost > 0) this.oxygen = Math.max(0, this.oxygen - o2Cost);
+                this.shatterOverheadBlock(curRowIdx, c, false);
+                break;
+              }
+              cell.fallOffset = 0.72;
+              this.coyoteCrushTimer = this.getEffectiveParryFrames();
+              this.coyoteCrushCellPos = { r: curRowIdx, c };
+              cell.crushWarnFrames = this.coyoteCrushTimer;
+              if (this.cinematicSlowMoEnabled) this.timeScale = Math.min(this.timeScale, 0.55);
+              soundEngine.playParryTension();
+              break;
+            }
             const targetBelow = this.getCell(nextR, c);
             if (targetBelow.state === 'EMPTY' && !(this.activeGuardian && nextR >= this.activeGuardian.arenaRow)) {
               cell.fallOffset -= 1;
@@ -8330,14 +8389,14 @@ export class EstratoSimulation {
       return;
     }
 
-    // 2c. GRAVEL Avalanche diagonal slide when landing on solid block (never slide into player body!)
+    // 2c. GRAVEL Avalanche diagonal slide when landing on solid block (never slide onto/above player head!)
     if (falling.kind === 'GRAVEL') {
       const pRowG = Math.floor(this.py - 0.45);
       const pColG = Math.round(this.px);
       const firstDir = (r + c) % 2 === 0 ? 1 : -1;
       for (const dir of [firstDir, -firstDir] as const) {
         const sc = c + dir;
-        if (sc === pColG && (r === pRowG || r + 1 === pRowG) && Math.abs(this.px - sc) < 0.65) {
+        if (sc === pColG && r + 1 >= pRowG - 3 && r + 1 <= pRowG && Math.abs(this.px - sc) < 0.75) {
           continue;
         }
         if (
@@ -9220,6 +9279,9 @@ export class EstratoSimulation {
       }
     }
 
+    const pRowNow = Math.floor(this.py - 0.45);
+    const pColNow = Math.round(this.px);
+
     // Apply WOBBLE vs SOLID transitions cleanly & flag 3-cluster harmonic tension
     for (const [cid, cells] of clusterCells.entries()) {
       const hasSupport = supportedClusters.has(cid);
@@ -9244,19 +9306,23 @@ export class EstratoSimulation {
           if (cell.state === 'SOLID') {
             const phys = this.getBlockMaterialPhysics(cell.kind);
             const below = this.getCell(r + 1, c);
-            if (phys.wobbleMult <= 0) {
+            const inOverheadCone = Math.abs(c - pColNow) <= 1 && r < pRowNow && pRowNow - r <= 10;
+            if (!inOverheadCone && phys.wobbleMult <= 0) {
               cell.state = 'FALLING';
               cell.fallOffset = 0;
               cell.fallDistance = 0;
               cell.fallSpeed = phys.initSpeed;
-            } else if (below.state === 'FALLING') {
+            } else if (!inOverheadCone && below.state === 'FALLING') {
               cell.state = 'FALLING';
               cell.fallOffset = 0;
               cell.fallDistance = 0;
               cell.fallSpeed = below.fallSpeed ?? phys.initSpeed;
             } else {
               cell.state = 'WOBBLE';
-              cell.wobbleMax = Math.max(10, Math.round(this.getCurrentWobbleFrames(r) * phys.wobbleMult));
+              cell.wobbleMax = Math.max(
+                inOverheadCone ? 18 : 10,
+                Math.round(this.getCurrentWobbleFrames(r) * Math.max(phys.wobbleMult, inOverheadCone ? 0.48 : 0))
+              );
               cell.wobbleTimer = 0;
             }
           }
@@ -9269,6 +9335,8 @@ export class EstratoSimulation {
     this.recomputeClustersAndSupport();
     const startR = Math.max(this.minPrunedRow, Math.floor(this.py) - 20);
     const endR = Math.min(this.maxGeneratedRow - 1, Math.floor(this.py) + 24);
+    const pRowNow = Math.floor(this.py - 0.45);
+    const pColNow = Math.round(this.px);
 
     // Sequential bottom-to-top cascade for non-sticky blocks directly above empty/falling space
     // (sticky same-color SOLID/PHASE clusters retain horizontal cantilever support per GDD)
@@ -9290,14 +9358,18 @@ export class EstratoSimulation {
         const below = this.getCell(r + 1, c);
         if (below.state === 'EMPTY' || below.state === 'FALLING') {
           const phys = this.getBlockMaterialPhysics(cell.kind);
-          if (phys.wobbleMult <= 0 || below.state === 'FALLING') {
+          const inOverheadCone = Math.abs(c - pColNow) <= 1 && r < pRowNow && pRowNow - r <= 10;
+          if (!inOverheadCone && (phys.wobbleMult <= 0 || below.state === 'FALLING')) {
             cell.state = 'FALLING';
             cell.fallOffset = 0;
             cell.fallDistance = 0;
             cell.fallSpeed = below.state === 'FALLING' ? (below.fallSpeed ?? phys.initSpeed) : phys.initSpeed;
           } else {
             cell.state = 'WOBBLE';
-            cell.wobbleMax = Math.max(10, Math.round(this.getCurrentWobbleFrames(r) * phys.wobbleMult));
+            cell.wobbleMax = Math.max(
+              inOverheadCone ? 18 : 10,
+              Math.round(this.getCurrentWobbleFrames(r) * Math.max(phys.wobbleMult, inOverheadCone ? 0.48 : 0))
+            );
             cell.wobbleTimer = 0;
           }
         }
@@ -10422,6 +10494,7 @@ export class EstratoSimulation {
       if (g.timerFrames % (isP2 ? 68 : 90) === 0) {
         g.ceilingRow += isP2 ? 0.42 : 0.35;
         if (g.ceilingRow >= this.py - 0.5) {
+          this.lastCrushInfo = 'Techo del Arquitecto';
           this.triggerDeath('APLASTAMIENTO');
         }
       }
@@ -10524,6 +10597,29 @@ export class EstratoSimulation {
     }
   }
 
+  private getBlockCrushLabel(kind: Cell['kind']): string {
+    switch (kind) {
+      case 'GRAVEL':
+        return 'Grava en avalancha';
+      case 'HEAVY_ORE':
+        return 'Mena Pesada';
+      case 'CRYSTAL':
+        return 'Cristal Fracturado';
+      case 'SLAG':
+        return 'Escoria Sólida';
+      case 'CRYO_SLAG':
+        return 'Escoria Criogénica';
+      case 'MAGMA_NODE':
+        return 'Nódulo de Magma';
+      case 'ACID_VAT':
+        return 'Contenedor Ácido';
+      case 'PHASE':
+        return 'Bloque de Fase';
+      default:
+        return 'Bloque Mineral';
+    }
+  }
+
   private triggerDeath(cause: 'APLASTAMIENTO' | 'ASFIXIA' | 'SINGULARIDAD'): void {
     if (this.finished) return;
     this.finished = true;
@@ -10542,6 +10638,7 @@ export class EstratoSimulation {
       victory: false,
       secretEnding: false,
       causeOfDeath: cause,
+      deathDetail: cause === 'APLASTAMIENTO' ? (this.lastCrushInfo ?? 'Impacto vertical') : undefined,
       depthMeters: this.maxDepthReached,
       durationSeconds: Math.round(this.frameCount / 60),
       maxChain: this.maxChain,

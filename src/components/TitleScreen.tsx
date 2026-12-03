@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { BookOpen, Keyboard, Lock, Settings, Shuffle, Smartphone, Volume2, VolumeX } from 'lucide-react';
+import { BookOpen, Keyboard, Lock, Settings, Shuffle, Smartphone, Unlock, Volume2, VolumeX } from 'lucide-react';
 import { ArchiveSave, ChassisId, GameMode, KeyBindings, MaterialId, RigUpgrades, TrialId, VisualSettings } from '../types/game';
 import { CHASSIS_LIST, STRATA } from '../data/catalog';
 import { GADGETS, RELICS, TRIAL_DEFS } from '../data/crafting';
@@ -84,6 +84,8 @@ interface TitleScreenProps {
   seed: string;
   onChangeSeed: (s: string) => void;
   onRandomSeed: () => void;
+  seedLocked?: boolean;
+  onToggleSeedLock?: () => void;
   isDaily: boolean;
   onToggleDaily: () => void;
   ascension: number;
@@ -115,6 +117,8 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
   seed,
   onChangeSeed,
   onRandomSeed,
+  seedLocked = false,
+  onToggleSeedLock,
   isDaily,
   onToggleDaily,
   ascension,
@@ -531,6 +535,22 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                 >
                   <Shuffle className="w-4 h-4" />
                 </button>
+                {onToggleSeedLock && (
+                  <button
+                    type="button"
+                    onClick={withClick(onToggleSeedLock)}
+                    disabled={isDaily}
+                    title={seedLocked ? 'Semilla fijada (repite mismo mapa)' : 'Semilla aleatoria en cada partida'}
+                    className={`shrink-0 px-2.5 py-2 text-[10px] font-pixel border-2 transition-colors cursor-pointer disabled:opacity-40 flex items-center gap-1 whitespace-nowrap ${
+                      seedLocked
+                        ? 'border-[#38BDF8] bg-[#0F1B26] text-[#38BDF8]'
+                        : 'border-[#2B2D38] bg-[#14151C] text-[#A1A1AA] hover:text-white'
+                    }`}
+                  >
+                    {seedLocked ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3" />}
+                    {seedLocked ? 'Fija' : 'Aleat.'}
+                  </button>
+                )}
                 <button
                   onClick={withClick(onToggleDaily)}
                   className={`shrink-0 px-3 py-2 text-xs font-pixel border-2 transition-colors cursor-pointer whitespace-nowrap ${
@@ -542,6 +562,13 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                   Diaria
                 </button>
               </div>
+              <p className="text-[11px] font-mono text-[#71717A]">
+                {isDaily
+                  ? 'Semilla diaria global sincronizada.'
+                  : seedLocked
+                    ? 'Semilla fijada: repetirás el mismo pozo al jugar o reintentar.'
+                    : 'Semilla aleatoria nueva en cada descenso o reintento.'}
+              </p>
             </div>
 
             {mode === 'CAMPAIGN' && (

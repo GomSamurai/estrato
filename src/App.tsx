@@ -27,6 +27,7 @@ export default function App() {
   const [archiveInitialTab, setArchiveInitialTab] = useState<'SHOP' | 'CHASSIS' | 'ARTIFACTS'>('SHOP');
   const [mode, setMode] = useState<GameMode>('CAMPAIGN');
   const [seed, setSeed] = useState<string>(() => generateRandomSeedCode());
+  const [seedLocked, setSeedLocked] = useState(false);
   const [isDaily, setIsDaily] = useState(false);
   const [ascension, setAscension] = useState(1);
   const [startDepth, setStartDepth] = useState(0);
@@ -85,12 +86,19 @@ export default function App() {
       setMode('ENDLESS');
     } else {
       setIsDaily(false);
+      setSeedLocked(false);
       setSeed(generateRandomSeedCode());
     }
   };
 
+  const resolveRunSeed = () => {
+    if (isDaily || mode === 'SPRINT_500' || (seedLocked && seed.trim().length > 0)) return;
+    setSeed(generateRandomSeedCode());
+  };
+
   const launchCampaignAtDepth = (requestedDepth: number, latestArchive: ArchiveSave = archive) => {
     soundEngine.init();
+    resolveRunSeed();
     if (requestedDepth > 0 && (latestArchive.unlockedElevators || []).includes(requestedDepth)) {
       const paid = payBodyReconstruction(latestArchive, requestedDepth);
       if (paid) {
@@ -111,6 +119,7 @@ export default function App() {
   const handleStartGame = () => {
     soundEngine.init();
     if (mode === 'DUEL') {
+      resolveRunSeed();
       setReconstructedFromElevator(false);
       setRunCounter((c) => c + 1);
       setScreen('DUEL');
@@ -120,6 +129,7 @@ export default function App() {
       launchCampaignAtDepth(startDepth, archive);
       return;
     }
+    resolveRunSeed();
     setReconstructedFromElevator(false);
     setRunCounter((c) => c + 1);
     setScreen('PLAYING');
@@ -208,6 +218,7 @@ export default function App() {
           if (mode === 'CAMPAIGN') {
             launchCampaignAtDepth(startDepth, archive);
           } else {
+            resolveRunSeed();
             setReconstructedFromElevator(false);
             setRunCounter((c) => c + 1);
           }
@@ -219,6 +230,7 @@ export default function App() {
   if (screen === 'DUEL') {
     return (
       <DuelView
+        key={runCounter}
         seed={seed}
         chassis={archive.selectedChassis}
         archive={archive}
@@ -258,8 +270,13 @@ export default function App() {
       trialId={trialId}
       onSelectTrial={setTrialId}
       seed={seed}
-      onChangeSeed={setSeed}
+      onChangeSeed={(val) => {
+        setSeed(val);
+        setSeedLocked(true);
+      }}
       onRandomSeed={() => setSeed(generateRandomSeedCode())}
+      seedLocked={seedLocked}
+      onToggleSeedLock={() => setSeedLocked((v) => !v)}
       isDaily={isDaily}
       onToggleDaily={handleToggleDaily}
       ascension={ascension}
