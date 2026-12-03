@@ -963,53 +963,64 @@ export function applyRunResultToArchive(
     gid && (nextInventory[gid] || 0) > 0 ? gid : null
   );
 
-  // Compute newly discovered lore fragments
+  // Compute newly discovered lore fragments (strictly gated on real activity in THIS run!)
   const prevLore = new Set(current.discoveredLore || ['LORE_01_BITACORA']);
   const runLore = new Set([...prevLore, ...(summary.discoveredLore || [])]);
-  if ((summary.maxCombo || 1) >= 4 || summary.maxChain >= 4) {
-    runLore.add('LORE_04_CADENA');
-  }
-  if ((mergedMinerals.SOLID?.destroyed || 0) >= 25) {
-    runLore.add('LORE_02_VETA_ROJA');
-  }
-  if (summary.parries >= 1) {
-    runLore.add('LORE_06_PARRY');
-  }
-  if ((summary.bouncesTriggered || 0) > 0 || (mergedMinerals.GRAVEL?.destroyed || 0) > 0) {
-    runLore.add('LORE_11_GRAVA');
-  }
-  if ((summary.acidMelts || 0) > 0 || (mergedMinerals.GAS_POCKET?.destroyed || 0) > 0) {
-    runLore.add('LORE_12_QUIMICA');
-  }
-  if ((summary.cachesOpened || 0) > 0) {
-    runLore.add('LORE_13_BOVEDAS');
-  }
-  if ((current.craftedRelics || []).length > 0 || (summary.gadgetsUsed || 0) > 0) {
-    runLore.add('LORE_14_FORJA');
-  }
-  if ((summary.bossesDefeated || 0) > 0) {
-    runLore.add('LORE_15_GUARDIANES');
-  }
-  if (summary.depthMeters >= 3000) {
-    runLore.add('LORE_16_CRONOLITO');
-  }
-  if ((summary.acidMelts || 0) >= 2 || summary.depthMeters >= 450) {
-    runLore.add('LORE_36_ACUIFEROS');
-  }
-  if ((summary.enemiesKilled || 0) >= 1) {
-    runLore.add('LORE_37_DRONES_EVASIVOS');
-  }
-  if ((summary.enemiesCrushed || 0) >= 1 || summary.depthMeters >= 700) {
-    runLore.add('LORE_38_ZAPADORES_TRAMPA');
-  }
-  if (summary.depthMeters >= 1100 || (summary.enemiesKilled || 0) >= 4) {
-    runLore.add('LORE_39_MIMICOS_FAUNA');
-  }
-  if (summary.depthMeters >= 1900) {
-    runLore.add('LORE_40_ESPECTRO_FASE');
-  }
-  if (summary.depthMeters >= 2800) {
-    runLore.add('LORE_41_ARCONTE');
+  const runActive =
+    runTotalBlocks > 0 ||
+    summary.parries > 0 ||
+    (summary.enemiesKilled || 0) > 0 ||
+    (summary.discoveredArtifacts?.length || 0) > 0 ||
+    (summary.gadgetsUsed || 0) > 0 ||
+    summary.depthMeters >= 40;
+  const runMins = summary.mineralStats || {};
+
+  if (runActive) {
+    if (summary.maxChain >= 4 || ((summary.maxCombo || 1) >= 6 && runTotalBlocks >= 15)) {
+      runLore.add('LORE_04_CADENA');
+    }
+    if ((runMins.SOLID?.destroyed || 0) >= 40) {
+      runLore.add('LORE_02_VETA_ROJA');
+    }
+    if (summary.parries >= 2) {
+      runLore.add('LORE_06_PARRY');
+    }
+    if ((summary.bouncesTriggered || 0) >= 2 || (runMins.GRAVEL?.destroyed || 0) >= 8) {
+      runLore.add('LORE_11_GRAVA');
+    }
+    if ((summary.acidMelts || 0) >= 3 || (runMins.GAS_POCKET?.destroyed || 0) >= 3) {
+      runLore.add('LORE_12_QUIMICA');
+    }
+    if ((summary.cachesOpened || 0) >= 1) {
+      runLore.add('LORE_13_BOVEDAS');
+    }
+    if ((summary.gadgetsUsed || 0) >= 2) {
+      runLore.add('LORE_14_FORJA');
+    }
+    if ((summary.bossesDefeated || 0) >= 1) {
+      runLore.add('LORE_15_GUARDIANES');
+    }
+    if (summary.depthMeters >= 3000) {
+      runLore.add('LORE_16_CRONOLITO');
+    }
+    if ((summary.acidMelts || 0) >= 4 || summary.depthMeters >= 450) {
+      runLore.add('LORE_36_ACUIFEROS');
+    }
+    if ((summary.enemiesKilled || 0) >= 3) {
+      runLore.add('LORE_37_DRONES_EVASIVOS');
+    }
+    if ((summary.enemiesCrushed || 0) >= 2 || summary.depthMeters >= 700) {
+      runLore.add('LORE_38_ZAPADORES_TRAMPA');
+    }
+    if (summary.depthMeters >= 1100 || (summary.enemiesKilled || 0) >= 6) {
+      runLore.add('LORE_39_MIMICOS_FAUNA');
+    }
+    if (summary.depthMeters >= 1900) {
+      runLore.add('LORE_40_ESPECTRO_FASE');
+    }
+    if (summary.depthMeters >= 2800) {
+      runLore.add('LORE_41_ARCONTE');
+    }
   }
 
   // Merge discovered Artifacts & Operator Mastery
@@ -1030,13 +1041,17 @@ export function applyRunResultToArchive(
     },
   };
 
-  if (nextArtifacts.size >= 1) runLore.add('LORE_17_COLAPSO_2149');
-  if ((current.totalRuns || 0) + 1 >= 3) runLore.add('LORE_18_PRIMERA_BRIGADA');
-  if (nextArtifacts.size >= 3) runLore.add('LORE_19_ARTEFACTOS_RELIC');
-  if ((summary.resonanceUsed || 0) >= 1) runLore.add('LORE_20_RESONANCIA_OPERADOR');
-  if (nextArtifacts.size >= 6 || Object.keys(nextMastery).length >= 2) runLore.add('LORE_21_VANGUARDIA_NORA_BRAM');
-  if (nextArtifacts.size >= 8 || summary.depthMeters >= 1200) runLore.add('LORE_22_IGNIS_MANTO');
-  if (nextArtifacts.size >= 10 || summary.depthMeters >= 1500) runLore.add('LORE_23_ORSON_CONTENCION');
+  if (runActive) {
+    if (nextArtifacts.size >= 1) runLore.add('LORE_17_COLAPSO_2149');
+    if ((current.totalRuns || 0) + 1 >= 5 && summary.depthMeters >= 150) runLore.add('LORE_18_PRIMERA_BRIGADA');
+    if (nextArtifacts.size >= 3) runLore.add('LORE_19_ARTEFACTOS_RELIC');
+    if ((summary.resonanceUsed || 0) >= 1) runLore.add('LORE_20_RESONANCIA_OPERADOR');
+    if (nextArtifacts.size >= 6 || (Object.keys(nextMastery).length >= 2 && summary.depthMeters >= 200)) {
+      runLore.add('LORE_21_VANGUARDIA_NORA_BRAM');
+    }
+    if (nextArtifacts.size >= 8 || summary.depthMeters >= 1200) runLore.add('LORE_22_IGNIS_MANTO');
+    if (nextArtifacts.size >= 10 || summary.depthMeters >= 1500) runLore.add('LORE_23_ORSON_CONTENCION');
+  }
 
   // Merge challenge progress
   const nextProgress = { ...(current.challengeProgress || {}) };

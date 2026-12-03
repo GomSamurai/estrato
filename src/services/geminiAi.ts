@@ -276,7 +276,7 @@ export async function generatePostRunDebrief(
   if (!isGeminiActive(cfg)) return fallback;
 
   const prompt = [
-    'Eres el analista táctico de la Caja Negra de ESTRATO (juego subterráneo adulto y difícil donde las combinaciones se detonan manualmente).',
+    'Eres el analista táctico de la Caja Negra de ESTRATO (juego subterráneo adulto y difícil donde las combinaciones detonan quirúrgicamente sin barrer la pantalla).',
     `Resumen de incursión: victoria=${summary.victory ? 'sí' : 'no'}, causa="${summary.causeOfDeath}"${summary.deathDetail ? ` (${summary.deathDetail})` : ''}, profundidad=-${summary.depthMeters}m, récord=-${bestDepth}m, duración=${summary.durationSeconds}s, cadenaMáx=${summary.maxChain}, parries=${summary.parries}, enemigosAbatidos=${summary.enemiesKilled || 0}, chasis="${summary.chassis}".`,
     'Genera un análisis breve, inmersivo y práctico en español.',
     'Responde en JSON exacto: {"missionTitle":"... (máx 35 chars)","diagnosis":"... (máx 170 chars)","nextTip":"... (máx 150 chars)"}',

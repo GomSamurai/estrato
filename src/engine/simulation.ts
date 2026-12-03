@@ -318,6 +318,7 @@ export class EstratoSimulation {
   public isSubmergedInWater = false;
   public oxygenStateLabel: string | null = null;
   public runXpEarned = 0;
+  public playerActionsInRun = 0;
   public inLastBreath = false;
 
   public depthMeters = 0;
@@ -1386,7 +1387,8 @@ export class EstratoSimulation {
     return out.slice(0, 4);
   }
 
-  private emitDestruction(r: number, c: number, color: string, basePoints: number, kind: string): void {
+  private emitDestruction(r: number, c: number, color: string, basePoints: number, kind: string, playerCaused = true): void {
+    if (!playerCaused) return;
     this.recordMineralStats(kind, r);
     // Reveal any concealed adjacent Elevator Gate uncovered by drilling/blasting
     for (const [dr, dc] of [
@@ -1519,36 +1521,39 @@ export class EstratoSimulation {
       deepestRow: Math.max(prev?.deepestRow || 0, Math.max(0, row)),
     };
 
-    if (normKind === 'SOLID' && nextCount >= 25) {
+    if (this.playerActionsInRun <= 0) return;
+
+    if (normKind === 'SOLID' && nextCount >= 40) {
       this.unlockLoreFragment('LORE_02_VETA_ROJA');
-    } else if (normKind === 'SLAG') {
+    } else if (normKind === 'SLAG' && nextCount >= 12) {
       this.unlockLoreFragment('LORE_03_ESCORIA');
-    } else if (normKind === 'CRYSTAL') {
+    } else if (normKind === 'CRYSTAL' && nextCount >= 6) {
       this.unlockLoreFragment('LORE_05_CRISTAL');
-    } else if (normKind === 'CONDUCTOR') {
+    } else if (normKind === 'CONDUCTOR' && nextCount >= 4) {
       this.unlockLoreFragment('LORE_07_CONDUCTOR');
-    } else if (normKind === 'PHASE') {
+    } else if (normKind === 'PHASE' && nextCount >= 5) {
       this.unlockLoreFragment('LORE_09_FASE');
-    } else if (normKind === 'GRAVEL' || normKind === 'BOUNCE_PAD') {
+    } else if ((normKind === 'GRAVEL' || normKind === 'BOUNCE_PAD') && nextCount >= 8) {
       this.unlockLoreFragment('LORE_11_GRAVA');
-    } else if (normKind === 'GAS_POCKET' || normKind === 'ACID_VAT') {
+    } else if ((normKind === 'GAS_POCKET' || normKind === 'ACID_VAT') && nextCount >= 3) {
       this.unlockLoreFragment('LORE_12_QUIMICA');
-    } else if (normKind === 'TREASURE_CACHE') {
+    } else if (normKind === 'TREASURE_CACHE' && nextCount >= 1) {
       this.unlockLoreFragment('LORE_13_BOVEDAS');
-    } else if (normKind === 'PRISM_CORE') {
+    } else if (normKind === 'PRISM_CORE' && nextCount >= 2) {
       this.unlockLoreFragment('LORE_25_PRISMA_MEMORIA');
-    } else if (normKind === 'HEAVY_ORE' && row >= 180) {
+    } else if (normKind === 'HEAVY_ORE' && nextCount >= 8 && row >= 150) {
       this.unlockLoreFragment('LORE_26_VORONIN_CAJA');
-    } else if (normKind === 'MAGNET_COIL') {
+    } else if (normKind === 'MAGNET_COIL' && nextCount >= 3) {
       this.unlockLoreFragment('LORE_27_BOBINAS_1974');
-    } else if (normKind === 'SEISMIC_BELL') {
+    } else if (normKind === 'SEISMIC_BELL' && nextCount >= 2) {
       this.unlockLoreFragment('LORE_29_CAMPANA_OCULTA');
-    } else if (normKind === 'BIO_SPORE') {
+    } else if (normKind === 'BIO_SPORE' && nextCount >= 4) {
       this.unlockLoreFragment('LORE_30_SPORAS_VIVAS');
     }
   }
 
   private unlockLoreFragment(id: string): void {
+    if (this.playerActionsInRun <= 0 && this.maxDepthReached < 25) return;
     if (this.discoveredLore.has(id)) return;
     this.discoveredLore.add(id);
     const def = LORE_FRAGMENTS.find((f) => f.id === id);
@@ -3762,7 +3767,7 @@ export class EstratoSimulation {
           const oldK = tc.kind || 'SOLID';
           this.setCell(corr.r, corr.c, makeEmptyCell());
           this.acidMelts++;
-          this.emitDestruction(corr.r, corr.c, '#4ADE80', 30, oldK);
+          this.emitDestruction(corr.r, corr.c, '#4ADE80', 30, oldK, this.playerActionsInRun > 0);
         }
       }
     }
@@ -5251,6 +5256,7 @@ export class EstratoSimulation {
     }
 
     this.performSwap(target.r1, target.c1, target.r2, target.c2);
+    this.playerActionsInRun++;
     return true;
   }
 
@@ -5403,6 +5409,7 @@ export class EstratoSimulation {
       dir
     );
     if (dashed) {
+      this.playerActionsInRun++;
       this.lastMoveInputDir = 0;
       this.dasHoldFrames = 0;
       this.dasRepeatCounter = 0;
@@ -5488,11 +5495,8 @@ export class EstratoSimulation {
     if (!target || tc < 0 || tc >= GRID_COLS || tr < 0) return hitEnemy;
     if (target.state === 'EMPTY' || target.state === 'DETONATING') return hitEnemy;
 
-    // Option A Tactical Pure: drilling an armed vein detonates that connected group intentionally!
-    if (target.state === 'IGNITING') {
-      this.activityPulseFrames = 90;
-      return this.detonateConnectedGroup(tr, tc);
-    }
+    // Immune while IGNITING (GDD 3.2): automatic fuse handles detonation cleanly
+    if (target.state === 'IGNITING') return false;
 
     // Elevator Gate interactive prompt (never broken by drill!)
     if (target.kind === 'ELEVATOR_GATE') {
@@ -5521,6 +5525,7 @@ export class EstratoSimulation {
     }
 
     this.activityPulseFrames = 90;
+    this.playerActionsInRun++;
     this.drillAt(tr, tc, true);
     if (tr === pRow + 1 && tc === pCol) {
       this.targetCol = pCol;
@@ -5532,11 +5537,7 @@ export class EstratoSimulation {
 
   private drillAt(r: number, c: number, fromPlayer = false, allowPierce = true): void {
     const cell = this.getCell(r, c);
-    if (cell.state === 'EMPTY') return;
-    if (cell.state === 'IGNITING') {
-      if (fromPlayer) this.detonateConnectedGroup(r, c);
-      return;
-    }
+    if (cell.state === 'EMPTY' || cell.state === 'IGNITING') return;
     if (cell.kind === 'ELEVATOR_GATE') {
       this.tryInteractElevatorGate(r, c);
       return;
@@ -6052,11 +6053,11 @@ export class EstratoSimulation {
     this.spawnParticles(c + 0.5, r + 0.5, '#9CA3AF', 10);
   }
 
-  private breakCrystal(r: number, c: number): void {
+  private breakCrystal(r: number, c: number, playerCaused = true): void {
     this.setCell(r, c, makeEmptyCell());
     this.spawnParticles(c + 0.5, r + 0.5, '#4AC6E8', 12);
     soundEngine.playDrill(false);
-    this.emitDestruction(r, c, '#4AC6E8', 45, 'CRYSTAL');
+    this.emitDestruction(r, c, '#4AC6E8', 45, 'CRYSTAL', playerCaused);
     if (this.hasModule('QUA_PRISM')) {
       const heal = this.hasModuleMk2('QUA_PRISM') ? 8 : 4;
       this.oxygen = Math.min(this.maxOxygen, this.oxygen + heal);
@@ -6223,6 +6224,7 @@ export class EstratoSimulation {
     });
     if (parriedHostiles > 0) {
       this.parries += parriedHostiles;
+      this.playerActionsInRun++;
       this.setActionPose('PARRY_SLASH', 14);
       this.triggerCinematicMoment('DESVÍO CINÉTICO', 'IMPACTO REVERTIDO', '#FACC15', 0.45, 0.06, 3, 0);
       soundEngine.playParry();
@@ -6718,6 +6720,7 @@ export class EstratoSimulation {
       ARTIFACTS.find((a) => a.stratumId === stratum.id) ||
       ARTIFACTS[0];
     this.setCell(r, c, makeEmptyCell());
+    this.playerActionsInRun++;
 
     const alreadyOwned =
       (this.config.archive.discoveredArtifacts || []).includes(art.id) ||
@@ -7306,6 +7309,7 @@ export class EstratoSimulation {
         maxLife: 14,
         color: '#FACC15',
       };
+      this.playerActionsInRun++;
       soundEngine.playSwap(targetC);
       if (!died) {
         this.addFloatingText(hitEnemy.x, hitEnemy.y - 1.2, 'ESCUDO ARRANCADO', 'ATURDIDO', '#FACC15');
@@ -7645,6 +7649,7 @@ export class EstratoSimulation {
     };
     this.checkImmediatePlayerFall();
     this.addFloatingText(destC + 0.5, destR - 0.2, forcedMode === 'PULL_TO_FRONT' ? 'BLOQUE ATRAÍDO' : 'EXTRAÍDO', undefined, beamColor);
+    this.playerActionsInRun++;
     return true;
   }
 
@@ -7699,6 +7704,7 @@ export class EstratoSimulation {
     }
 
     this.performSwap(r1, c1, r2, c2);
+    this.playerActionsInRun++;
     return true;
   }
 
@@ -7862,6 +7868,7 @@ export class EstratoSimulation {
     this.coyoteCrushTimer = 0;
     this.coyoteCrushCellPos = null;
     this.parries++;
+    this.playerActionsInRun++;
     this.discoveredCodex.add('MECH_PARRY');
     this.unlockLoreFragment('LORE_06_PARRY');
 
@@ -8120,7 +8127,7 @@ export class EstratoSimulation {
           if (cell.crystalTriggered) {
             cell.crystalTimer++;
             if (cell.crystalTimer >= 24) {
-              this.breakCrystal(r, c);
+              this.breakCrystal(r, c, this.playerActionsInRun > 0);
               this.recomputeClustersAndSupport();
             }
           }
@@ -8446,26 +8453,16 @@ export class EstratoSimulation {
       for (let c = 0; c < GRID_COLS; c++) {
         const cell = row[c];
         if (cell.state === 'IGNITING') {
-          if (this.hasOvercharge('OC_RUNAWAY')) {
-            cell.fuseTimer--;
-            cell.meltProgress = Math.min(1, 1 - Math.max(0, cell.fuseTimer) / Math.max(1, cell.fuseMax || 1));
-            if (this.frameCount % 3 === 0) {
-              const stratumMelt = this.getStratumForRow(r);
-              const mCol = cell.color >= 0 ? stratumMelt.blockColors[cell.color] : '#FB923C';
-              this.fx.spawnMeltDrip(r, c, mCol);
-            }
-            if (cell.fuseTimer <= 0) {
-              cell.state = 'DETONATING';
-              cell.detonateTimer = DETONATING_FRAMES;
-            }
-          } else {
-            // Option A Tactical Pure: armed veins remain stable until player detonates/drills/taps them!
-            cell.meltProgress = 0.28 + 0.16 * Math.sin(this.frameCount * 0.14);
-            if (this.frameCount % 10 === 0) {
-              const stratumMelt = this.getStratumForRow(r);
-              const mCol = cell.color >= 0 ? stratumMelt.blockColors[cell.color] : '#FB923C';
-              this.fx.spawnCellularBurst(c + 0.5, r + 0.5, 'SPARK', mCol, 1, 0.04);
-            }
+          cell.fuseTimer--;
+          cell.meltProgress = Math.min(1, 1 - Math.max(0, cell.fuseTimer) / Math.max(1, cell.fuseMax || 1));
+          if (this.frameCount % 3 === 0) {
+            const stratumMelt = this.getStratumForRow(r);
+            const mCol = cell.color >= 0 ? stratumMelt.blockColors[cell.color] : '#FB923C';
+            this.fx.spawnMeltDrip(r, c, mCol);
+          }
+          if (cell.fuseTimer <= 0) {
+            cell.state = 'DETONATING';
+            cell.detonateTimer = DETONATING_FRAMES;
           }
         } else if (cell.state === 'DETONATING') {
           cell.detonateTimer--;
@@ -8556,7 +8553,7 @@ export class EstratoSimulation {
         return;
       }
       if (below.kind === 'BIO_SPORE') {
-        this.recordMineralStats('BIO_SPORE', belowR);
+        if (this.playerActionsInRun > 0) this.recordMineralStats('BIO_SPORE', belowR);
         this.acidPuddles.push({ r: belowR, c: belowC, timer: 240, maxTimer: 240 });
         soundEngine.playAcidMelt(belowC);
         this.fx.spawnCellularBurst(belowC + 0.5, belowR + 0.5, 'ACID', '#4ADE80', 16, 0.14);
@@ -8705,10 +8702,9 @@ export class EstratoSimulation {
 
     if (falling.kind === 'CRYSTAL' && falling.fallDistance >= 3) {
       this.setCell(r, c, makeEmptyCell());
-      this.recordMineralStats('CRYSTAL', r);
       this.addMaterial('cuarzo', 1);
       this.spawnParticles(c + 0.5, r + 0.5, '#67E8F9', 12);
-      this.emitDestruction(r, c, '#67E8F9', 35, 'CRYSTAL');
+      this.emitDestruction(r, c, '#67E8F9', 35, 'CRYSTAL', this.playerActionsInRun > 0);
       return;
     }
 
@@ -8886,7 +8882,10 @@ export class EstratoSimulation {
         }
       }
     }
-    if (triggered) soundEngine.playSwap();
+    if (triggered) {
+      this.playerActionsInRun++;
+      soundEngine.playSwap();
+    }
     return triggered;
   }
 
@@ -8943,6 +8942,7 @@ export class EstratoSimulation {
       }
     }
     if (triggered) {
+      this.playerActionsInRun++;
       soundEngine.playSwap();
     }
     return triggered;
@@ -9744,12 +9744,12 @@ export class EstratoSimulation {
               this.addIsotopes(4, true);
               this.addStyle('SWAP_PUZZLE', 25);
               this.addFloatingText(c + 0.5, r - 0.6, 'PERMUTA TÁCTICA! +4 ISO', undefined, '#C084FC');
-            } else if (!hasExistingIgniting && Math.abs(r - this.py) <= 6) {
+            } else if (!hasExistingIgniting && connectedSize >= 6 && Math.abs(r - this.py) <= 6) {
               this.addFloatingText(
                 c + 0.5,
                 r - 0.35,
-                connectedSize >= 6 ? `CARGA REFORZADA ×${connectedSize}` : 'CARGA ARMADA',
-                'PICA O DETONA',
+                `IGNICIÓN ×${connectedSize}`,
+                undefined,
                 '#FACC15'
               );
             }
