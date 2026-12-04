@@ -270,7 +270,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
               mode === 'DUEL' ? 'text-[#FACC15]' : ''
             }`}
           >
-            Duelo 1v1
+            Dobles (VS / Co-op)
           </button>
           <button
             onClick={withClick(onOpenArchive)}
@@ -456,7 +456,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                   ['ENDLESS', 'Abismo Infinito', 'Escalado continuo'],
                   ['SPRINT_500', 'Sprint 500m', 'Contra el reloj'],
                   ['TRIAL', 'Pruebas Élite', '4 desafíos extremos'],
-                  ['DUEL', 'Duelo Sísmico', '1v1 IA o Local'],
+                  ['DUEL', 'Dobles (VS / Co-op)', 'Bot IA, Local o Sala Online'],
                 ] as [GameMode, string, string][]
               ).map(([mId, label, sub]) => (
                 <button
@@ -712,7 +712,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
               onClick={withClick(onStartGame)}
               className="pixel-btn-primary px-7 py-3 text-white font-pixel text-xs sm:text-sm font-bold tracking-wide cursor-pointer whitespace-nowrap"
             >
-              {mode === 'DUEL' ? 'Iniciar Duelo Sísmico' : 'Iniciar Descenso'}
+              {mode === 'DUEL' ? 'Abrir Sala Dobles' : 'Iniciar Descenso'}
             </button>
             <button
               onClick={withClick(onOpenArchive)}

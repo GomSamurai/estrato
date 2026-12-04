@@ -387,6 +387,25 @@ export const MobileTitle: React.FC<MobileTitleProps> = ({
                 <div className="text-[10px] text-[#8E92A4] mt-0.5">{sub}</div>
               </button>
             ))}
+            <button
+              type="button"
+              onClick={tapFeedback(() => onSelectMode('DUEL'))}
+              className={`col-span-2 p-2.5 text-left border-2 cursor-pointer flex items-center justify-between gap-2 ${
+                mode === 'DUEL' ? 'border-[#38BDF8] bg-[#0F1B26]' : 'border-[#2B2D38] bg-[#14151C]'
+              }`}
+            >
+              <div>
+                <div className="font-display text-base font-bold text-white leading-tight">
+                  Dobles · Versus y Co-op
+                </div>
+                <div className="text-[10px] text-[#38BDF8] mt-0.5">
+                  Bot IA Offline · Sala Online por código · Pozo compartido y PiP
+                </div>
+              </div>
+              <span className="font-pixel text-[8px] px-2 py-1 border border-[#38BDF8]/60 text-[#38BDF8] shrink-0">
+                2P / IA
+              </span>
+            </button>
           </div>
 
           {mode === 'TRIAL' && (
@@ -587,7 +606,7 @@ export const MobileTitle: React.FC<MobileTitleProps> = ({
           onClick={tapFeedback(onStartGame)}
           className="pixel-btn-primary flex-1 py-3 font-pixel text-sm font-bold text-white tracking-wider cursor-pointer"
         >
-          ▶ DESCENDER
+          ▶ {mode === 'DUEL' ? 'ABRIR SALA DOBLES' : 'DESCENDER'}
         </button>
       </footer>
       <TacticalGuideModal

@@ -14,7 +14,7 @@ import {
   saveVisualSettings,
   selectOperatorChassis,
 } from '../../src/storage/archive';
-import { ArchiveSave, ChassisId, GameMode, RunSummary, TrialId, VisualSettings } from '../../src/types/game';
+import { ArchiveSave, ChassisId, GameMode, MultiplayerSubMode, RunSummary, TrialId, VisualSettings } from '../../src/types/game';
 import { loadHapticsEnabled, saveHapticsEnabled } from './haptics';
 import { MobileControlsSheet } from './components/MobileControlsSheet';
 import { MobileGameCanvas } from './components/MobileGameCanvas';
@@ -22,10 +22,23 @@ import { MobileHub, MobileHubTab } from './components/MobileHub';
 import { MobileSplash } from './components/MobileSplash';
 import { MobileTitle } from './components/MobileTitle';
 import { CinematicIntro } from '../../src/components/CinematicIntro';
+import { MultiplayerArena } from '../../src/components/MultiplayerArena';
 
-type MobileScreen = 'SPLASH' | 'INTRO' | 'TITLE' | 'PLAYING' | 'HUB';
+type MobileScreen = 'SPLASH' | 'INTRO' | 'TITLE' | 'PLAYING' | 'HUB' | 'DUEL';
+
+function readMobileRoomInvite(): { room?: string; subMode?: MultiplayerSubMode } {
+  if (typeof window === 'undefined') return {};
+  const params = new URLSearchParams(window.location.search);
+  const r = params.get('room')?.trim();
+  const mp = params.get('mp')?.trim() as MultiplayerSubMode | undefined;
+  return {
+    room: r || undefined,
+    subMode: mp === 'COOP' || mp === 'VERSUS_SURVIVAL' || mp === 'VERSUS_TIMED' ? mp : undefined,
+  };
+}
 
 export const MobileApp: React.FC = () => {
+  const initialInvite = readMobileRoomInvite();
   const [visualSettings, setVisualSettings] = useState<VisualSettings>(() => {
     const loaded = loadVisualSettings();
     return {
@@ -33,7 +46,11 @@ export const MobileApp: React.FC = () => {
       cameraAnchorY: clampCameraAnchorY(loaded.cameraAnchorY, DEFAULT_MOBILE_CAMERA_ANCHOR_Y),
     };
   });
-  const [screen, setScreen] = useState<MobileScreen>(() => (visualSettings.skipIntro ? 'TITLE' : 'INTRO'));
+  const [screen, setScreen] = useState<MobileScreen>(() =>
+    initialInvite.room ? 'DUEL' : visualSettings.skipIntro ? 'TITLE' : 'INTRO'
+  );
+  const [inviteRoomCode] = useState<string | undefined>(initialInvite.room);
+  const [inviteSubMode] = useState<MultiplayerSubMode | undefined>(initialInvite.subMode);
   const [hubInitialTab, setHubInitialTab] = useState<MobileHubTab>('SHOP');
   const [mode, setMode] = useState<GameMode>('CAMPAIGN');
   const [seed, setSeed] = useState<string>(() => generateRandomSeedCode());
@@ -82,7 +99,7 @@ export const MobileApp: React.FC = () => {
       if (screen === 'PLAYING' && canvasBackHandlerRef.current) {
         if (canvasBackHandlerRef.current()) return 'HANDLED';
       }
-      if (screen === 'HUB') {
+      if (screen === 'HUB' || screen === 'DUEL') {
         setScreen('TITLE');
         return 'HANDLED';
       }
@@ -155,6 +172,13 @@ export const MobileApp: React.FC = () => {
 
   const handleStartGame = () => {
     soundEngine.init();
+    if (mode === 'DUEL') {
+      resolveRunSeed();
+      setReconstructedFromElevator(false);
+      setRunCounter((c) => c + 1);
+      setScreen('DUEL');
+      return;
+    }
     if (mode === 'CAMPAIGN') {
       launchCampaignAtDepth(startDepth, archive);
       return;
@@ -326,6 +350,23 @@ export const MobileApp: React.FC = () => {
           onRegisterBackHandler={(fn) => {
             canvasBackHandlerRef.current = fn;
           }}
+        />
+      )}
+
+      {screen === 'DUEL' && (
+        <MultiplayerArena
+          key={runCounter}
+          seed={seed}
+          chassis={archive.selectedChassis}
+          archive={archive}
+          visualSettings={visualSettings}
+          isMobile
+          hapticsEnabled={hapticsEnabled}
+          initialRoomCode={inviteRoomCode}
+          initialSubMode={inviteSubMode}
+          soundEnabled={soundEnabled}
+          onToggleSound={toggleSound}
+          onExit={() => setScreen('TITLE')}
         />
       )}
 

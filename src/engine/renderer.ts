@@ -12,6 +12,8 @@ import {
   Cell,
   CENTER_COL,
   ChassisId,
+  CompactActorSnap,
+  CompactViewportSnapshot,
   CosmeticId,
   GrappleDragPreview,
   GRID_COLS,
@@ -24,6 +26,7 @@ import {
   VisualSettings,
 } from '../types/game';
 import { EstratoSimulation } from './simulation';
+import { decodeCompactCell } from './coopBot';
 import { F_ACID, F_CRYO, F_LAVA, F_MIASMA, F_WATER, FLUID_SUB } from './fluids';
 import { createScarfNodes, ScarfNode, stepScarfNodes } from './fx';
 import { soundEngine } from './audio';
@@ -93,6 +96,18 @@ export function getLeftWorldCol(cameraCol: number): number {
 function worldColToVX(col: number, leftWorldCol: number): number {
   return VIRTUAL_WALL + (col - leftWorldCol) * VIRTUAL_CELL;
 }
+
+export const BASE_MP_UPGRADES: RigUpgrades = {
+  drillTier: 0,
+  thrusterTier: 0,
+  tankTier: 0,
+  armorTier: 0,
+  capacitorTier: 0,
+  magnetTier: 0,
+  tetherTier: 0,
+  fluidSealTier: 0,
+  combatTier: 0,
+};
 
 export const DEFAULT_PC_CAMERA_ANCHOR_Y = 0.42;
 export const DEFAULT_MOBILE_CAMERA_ANCHOR_Y = 0.60;
@@ -189,6 +204,32 @@ export function getPlayerScreenPos(
     y: rect.top + (vy / Math.max(1, vH)) * rect.height,
     cellSize,
   };
+}
+
+export function screenPointToCoopGuestCell(
+  clientX: number,
+  clientY: number,
+  rect: { left: number; top: number; width: number; height: number },
+  snap: CompactViewportSnapshot,
+  cameraAnchorY = DEFAULT_PC_CAMERA_ANCHOR_Y
+): { r: number; c: number; cellSize: number; playerX: number; playerY: number } | null {
+  const actor = snap.p2 || snap.p1;
+  const vH = getVirtualHeight(rect.width, rect.height);
+  const visibleRows = vH / VIRTUAL_CELL;
+  const anchorY = clampCameraAnchorY(cameraAnchorY, DEFAULT_PC_CAMERA_ANCHOR_Y);
+  const topWorldRow = actor.py - 0.5 - visibleRows * anchorY;
+  const leftWorldCol = getLeftWorldCol(actor.px);
+  const vx = ((clientX - rect.left) / Math.max(1, rect.width)) * VIRTUAL_W;
+  const vy = ((clientY - rect.top) / Math.max(1, rect.height)) * vH;
+  const c = Math.floor((vx - VIRTUAL_WALL) / VIRTUAL_CELL + leftWorldCol);
+  const r = Math.floor(vy / VIRTUAL_CELL + topWorldRow);
+  const cellSize = (VIRTUAL_CELL / VIRTUAL_W) * rect.width;
+  const pvx = worldColToVX(actor.px + 0.5, leftWorldCol);
+  const pvy = (actor.py - 0.5 - topWorldRow) * VIRTUAL_CELL;
+  const playerX = rect.left + (pvx / VIRTUAL_W) * rect.width;
+  const playerY = rect.top + (pvy / Math.max(1, vH)) * rect.height;
+  if (c < 0 || c >= GRID_COLS || r < 0) return null;
+  return { r, c, cellSize, playerX, playerY };
 }
 
 export interface ExoRigRenderOpts {
@@ -1841,6 +1882,79 @@ export function renderSimulation(
   // ==================== EXO-RIG PLAYER, VERLET SCARF & AFTERIMAGES ====================
   drawPlayer(v, sim, topWorldRow, leftWorldCol, timeSec, baseStratum);
 
+  // P1 Co-op Stasis Pod when downed
+  if (sim.p1DownedTimer > 0) {
+    const pulse = Math.floor(timeSec * 10) % 2 === 0;
+    drawPixelCircle(v, playerVX, playerVY - 2, 16, pulse ? '#F43F5E' : '#FACC15', 2);
+    drawPixelText(
+      v,
+      `SOS ${Math.max(1, Math.ceil(sim.p1DownedTimer / 60))}s`,
+      playerVX,
+      Math.max(10, playerVY - 24),
+      pulse ? '#FFFFFF' : '#F43F5E',
+      { outline: '#09090B', align: 'center' }
+    );
+  }
+
+  // Co-op Partner Operator in the exact same shaft!
+  if (sim.coopPartner) {
+    const pt = sim.coopPartner;
+    if (pt.activeBeam) {
+      const fx = Math.round(worldColToVX(pt.activeBeam.fromX, leftWorldCol));
+      const fy = Math.round((pt.activeBeam.fromY - topWorldRow) * VIRTUAL_CELL);
+      const tx = Math.round(worldColToVX(pt.activeBeam.toX, leftWorldCol));
+      const ty = Math.round((pt.activeBeam.toY - topWorldRow) * VIRTUAL_CELL);
+      drawPixelLine(v, fx, fy, tx, ty, '#09090B', 3);
+      drawPixelLine(v, fx, fy, tx, ty, pt.activeBeam.color, 1);
+    }
+
+    const ptX = Math.round(worldColToVX(pt.px + 0.5, leftWorldCol));
+    const ptY = Math.round((pt.py - 0.5 - topWorldRow) * VIRTUAL_CELL);
+    if (ptY >= -28 && ptY <= vH + 28) {
+      drawPixelCircle(v, ptX, ptY - 1, 14, pt.state === 'downed' ? '#F43F5E' : '#22D3EE', 1);
+      const p2Pose: RigPose =
+        pt.actionPose ||
+        (pt.isClimbing ? 'CLIMB' : pt.state === 'falling' ? (pt.slamDiving ? 'SLAM_DIVE' : 'FALL') : pt.state === 'moving' ? 'WALK' : 'IDLE');
+      const p2FastAnim8 = Math.floor(timeSec * 12) & 7;
+      const p2Spr = getExoRigPixelSprite({
+        chassis: pt.chassis,
+        upgrades: BASE_MP_UPGRADES,
+        rigLevel: 1,
+        pose: p2Pose,
+        animFrame: p2FastAnim8,
+        aimDir: pt.aimDir,
+        facing: pt.facing,
+        tintColor: pt.hurtFlashTimer > 0 ? '#F43F5E' : pt.state === 'downed' ? '#FACC15' : undefined,
+      });
+      v.drawImage(p2Spr, ptX - 18, ptY - 18);
+
+      // Partner mini O2 bar + Label tag
+      const o2Ratio = Math.max(0, Math.min(1, pt.oxygen / Math.max(1, pt.maxOxygen)));
+      v.fillStyle = '#09090B';
+      v.fillRect(ptX - 11, ptY + 13, 22, 4);
+      v.fillStyle = o2Ratio <= 0.25 ? '#F43F5E' : '#22D3EE';
+      v.fillRect(ptX - 10, ptY + 14, Math.round(20 * o2Ratio), 2);
+
+      if (pt.state === 'downed') {
+        const pulse = Math.floor(timeSec * 10) % 2 === 0;
+        drawPixelCircle(v, ptX, ptY - 1, 18, pulse ? '#F43F5E' : '#FACC15', 2);
+        drawPixelText(
+          v,
+          `${pt.label} SOS ${Math.max(1, Math.ceil(pt.downedTimer / 60))}s`,
+          ptX,
+          Math.max(10, ptY - 24),
+          pulse ? '#FFFFFF' : '#F43F5E',
+          { outline: '#09090B', align: 'center' }
+        );
+      } else {
+        drawPixelText(v, pt.label, ptX, Math.max(8, ptY - 21), '#22D3EE', {
+          outline: '#09090B',
+          align: 'center',
+        });
+      }
+    }
+  }
+
   // Wall-cling Climb Stamina vertical gauge beside player when < 98% or in cooldown delay
   if ((sim.climbStamina < sim.climbMaxStamina * 0.98 || sim.climbStaminaDelay > 0) && !sim.finished) {
     const ratio = Math.max(0, Math.min(1, sim.climbStamina / Math.max(1, sim.climbMaxStamina)));
@@ -2439,6 +2553,26 @@ export function renderSimulation(
     v.fillStyle = fastAnim4 % 2 === 0 ? 'rgba(250, 204, 21, 0.36)' : 'rgba(255, 255, 255, 0.22)';
     v.fillRect(VIRTUAL_WALL, 0, VIRTUAL_PLAY_W, 2);
     v.fillRect(VIRTUAL_WALL, vH - 2, VIRTUAL_PLAY_W, 2);
+  }
+
+  // Co-op Partner offscreen radar marker inside viewport edge
+  if (sim.coopPartner && !sim.finished) {
+    const pt = sim.coopPartner;
+    const ptY = Math.round((pt.py - 0.5 - topWorldRow) * VIRTUAL_CELL);
+    const ptX = Math.max(VIRTUAL_WALL + 28, Math.min(VIRTUAL_W - VIRTUAL_WALL - 28, Math.round(worldColToVX(pt.px + 0.5, leftWorldCol))));
+    if (ptY < 6) {
+      const diffM = Math.max(1, Math.round(sim.py - pt.py));
+      const col = pt.state === 'downed' ? '#F43F5E' : '#22D3EE';
+      v.fillStyle = 'rgba(9, 10, 16, 0.9)';
+      v.fillRect(ptX - 28, 4, 56, 11);
+      drawPixelText(v, `▲ ${pt.label} -${diffM}m`, ptX, 7, col, { align: 'center' });
+    } else if (ptY > vH - 6) {
+      const diffM = Math.max(1, Math.round(pt.py - sim.py));
+      const col = pt.state === 'downed' ? '#F43F5E' : '#22D3EE';
+      v.fillStyle = 'rgba(9, 10, 16, 0.9)';
+      v.fillRect(ptX - 28, vH - 16, 56, 11);
+      drawPixelText(v, `▼ ${pt.label} +${diffM}m`, ptX, vH - 13, col, { align: 'center' });
+    }
   }
 
   v.restore(); // end shaft clip
@@ -3588,5 +3722,362 @@ export function renderTitleDiorama(
   ctx.imageSmoothingEnabled = false;
   ctx.clearRect(0, 0, width, height);
   ctx.drawImage(buf, 0, 0, width, height);
+  ctx.restore();
+}
+
+function drawCompactShaftCell(
+  ctx: CanvasRenderingContext2D,
+  code: string,
+  bx: number,
+  by: number,
+  r: number,
+  c: number,
+  stratum: StratumPalette,
+  anim4: number,
+  fastAnim4: number
+): void {
+  const d = decodeCompactCell(code);
+  if (d.water) {
+    ctx.fillStyle = 'rgba(14, 165, 233, 0.36)';
+    ctx.fillRect(bx, by + 3, VIRTUAL_CELL, VIRTUAL_CELL - 3);
+    ctx.fillStyle = 'rgba(186, 230, 253, 0.55)';
+    ctx.fillRect(bx, by + 3, VIRTUAL_CELL, 2);
+    return;
+  }
+  if (d.empty) return;
+
+  if (d.kind === 'SOLID' || d.kind === 'PHASE') {
+    const colHex = stratum.blockColors[d.color % stratum.blockColors.length] || '#EE4E34';
+    const isIgniting = d.state === 'IGNITING';
+    const pulse = isIgniting && fastAnim4 % 2 === 0;
+    const spr = getMineralBlockSprite(
+      stratum.id,
+      pulse ? '#FFFFFF' : colHex,
+      d.color,
+      ((r * 7 + c * 11) & 3) as number,
+      0,
+      isIgniting
+    );
+    ctx.drawImage(spr, bx, by);
+    if (d.kind === 'PHASE') {
+      ctx.fillStyle = '#E879F9';
+      ctx.fillRect(bx + 10, by + 10, 4, 4);
+    }
+    if (d.state === 'FALLING') {
+      ctx.fillStyle = 'rgba(244, 63, 94, 0.42)';
+      ctx.fillRect(bx, by, VIRTUAL_CELL, 2);
+    } else if (d.state === 'WOBBLE') {
+      ctx.fillStyle = 'rgba(250, 204, 21, 0.45)';
+      ctx.fillRect(bx + 1, by + 1, VIRTUAL_CELL - 2, 2);
+    }
+    return;
+  }
+
+  switch (d.kind) {
+    case 'GARBAGE':
+      ctx.drawImage(getSlagBlockSprite(stratum.slagColor, 1, true, ((r + c) & 3) as number, anim4), bx, by);
+      ctx.fillStyle = 'rgba(244, 63, 94, 0.25)';
+      ctx.fillRect(bx, by, VIRTUAL_CELL, VIRTUAL_CELL);
+      break;
+    case 'SLAG':
+      ctx.drawImage(getSlagBlockSprite(stratum.slagColor, 2, false, ((r + c) & 3) as number, anim4), bx, by);
+      break;
+    case 'GRAVEL':
+      ctx.drawImage(getGravelBlockSprite(((r + c) & 3) as number), bx, by);
+      break;
+    case 'HEAVY_ORE':
+      ctx.drawImage(getHeavyOreBlockSprite(stratum.slagAccent, 2, 2), bx, by);
+      break;
+    case 'OXYGEN':
+      ctx.drawImage(getOxygenPodSprite(anim4), bx, by);
+      break;
+    case 'CRYSTAL':
+      ctx.drawImage(getCrystalBlockSprite('#38BDF8', 0, false, anim4), bx, by);
+      break;
+    case 'BEDROCK':
+      ctx.drawImage(getBedrockBlockSprite(0, ((r + c) & 3) as number, anim4), bx, by);
+      break;
+    case 'SUPPORT_BEAM':
+      ctx.drawImage(getSupportBeamBlockSprite(), bx, by);
+      break;
+    case 'HAZARD':
+      ctx.drawImage(getMagmaNodeBlockSprite(anim4), bx, by);
+      break;
+  }
+}
+
+function drawCompactActor(
+  ctx: CanvasRenderingContext2D,
+  actor: CompactActorSnap,
+  topWorldRow: number,
+  leftWorldCol: number,
+  timeSec: number,
+  haloColor: string,
+  fastAnim8: number
+): void {
+  if (actor.beam) {
+    const fx = Math.round(worldColToVX(actor.beam.fx, leftWorldCol));
+    const fy = Math.round((actor.beam.fy - topWorldRow) * VIRTUAL_CELL);
+    const tx = Math.round(worldColToVX(actor.beam.tx, leftWorldCol));
+    const ty = Math.round((actor.beam.ty - topWorldRow) * VIRTUAL_CELL);
+    drawPixelLine(ctx, fx, fy, tx, ty, '#09090B', 3);
+    drawPixelLine(ctx, fx, fy, tx, ty, actor.beam.col, 1);
+  }
+  const ax = Math.round(worldColToVX(actor.px + 0.5, leftWorldCol));
+  const ay = Math.round((actor.py - 0.5 - topWorldRow) * VIRTUAL_CELL);
+  drawPixelCircle(ctx, ax, ay - 1, 14, actor.downed > 0 ? '#F43F5E' : haloColor, 1);
+  const spr = getExoRigPixelSprite({
+    chassis: actor.chassis,
+    upgrades: BASE_MP_UPGRADES,
+    rigLevel: 1,
+    pose: actor.pose,
+    animFrame: fastAnim8,
+    aimDir: actor.aimDir,
+    facing: actor.facing,
+    tintColor: actor.hurt ? '#F43F5E' : actor.downed > 0 ? '#FACC15' : undefined,
+  });
+  ctx.drawImage(spr, ax - 18, ay - 18);
+
+  const o2Ratio = Math.max(0, Math.min(1, actor.o2 / 100));
+  ctx.fillStyle = '#09090B';
+  ctx.fillRect(ax - 11, ay + 13, 22, 4);
+  ctx.fillStyle = o2Ratio <= 0.25 ? '#F43F5E' : haloColor;
+  ctx.fillRect(ax - 10, ay + 14, Math.round(20 * o2Ratio), 2);
+
+  if (actor.downed > 0) {
+    const pulse = Math.floor(timeSec * 10) % 2 === 0;
+    drawPixelCircle(ctx, ax, ay - 1, 18, pulse ? '#F43F5E' : '#FACC15', 2);
+    drawPixelText(ctx, `${actor.label} SOS ${actor.downed}s`, ax, Math.max(8, ay - 23), pulse ? '#FFFFFF' : '#F43F5E', {
+      outline: '#09090B',
+      align: 'center',
+    });
+  } else {
+    drawPixelText(ctx, actor.label, ax, Math.max(8, ay - 21), haloColor, {
+      outline: '#09090B',
+      align: 'center',
+    });
+  }
+}
+
+/**
+ * Renders an opponent's live pixel-art CRT mini-monitor (used in Versus Portrait PiP & PC Online Versus).
+ */
+export function renderRivalMiniMonitor(
+  ctx: CanvasRenderingContext2D,
+  snap: CompactViewportSnapshot,
+  width: number,
+  height: number,
+  timeSec: number,
+  opts?: { accentColor?: string; label?: string }
+): void {
+  const rowCount = Math.max(7, snap.rows.length || 9);
+  const vW = VIRTUAL_PLAY_W;
+  const vH = rowCount * VIRTUAL_CELL;
+  const [buf, v] = ensureVirtualBuffer(vW, vH);
+
+  let stratum = STRATA[0];
+  for (const s of STRATA) {
+    if (snap.depth >= s.depthStart) stratum = s;
+  }
+
+  v.save();
+  v.imageSmoothingEnabled = false;
+  v.fillStyle = stratum.bg;
+  v.fillRect(0, 0, vW, vH);
+
+  const leftWorldCol = getLeftWorldCol(snap.p1.px);
+  const topWorldRow = snap.topRow;
+  const anim4 = Math.floor(timeSec * 6) & 3;
+  const fastAnim4 = Math.floor(timeSec * 14) & 3;
+  const fastAnim8 = Math.floor(timeSec * 12) & 7;
+
+  for (let i = 0; i < snap.rows.length; i++) {
+    const worldR = snap.topRow + i;
+    const rowStr = snap.rows[i];
+    if (!rowStr) continue;
+    const by = i * VIRTUAL_CELL;
+    for (let c = 0; c < GRID_COLS; c++) {
+      if (c + 1 < leftWorldCol || c > leftWorldCol + VISIBLE_COLS) continue;
+      const code = rowStr.slice(c * 2, c * 2 + 2);
+      const bx = Math.round((c - leftWorldCol) * VIRTUAL_CELL);
+      drawCompactShaftCell(v, code, bx, by, worldR, c, stratum, anim4, fastAnim4);
+    }
+  }
+
+  // Draw Rival Exo-Rig sprite offset cleanly into playfield coords (no side walls)
+  const rAx = Math.round((snap.p1.px - leftWorldCol + 0.5) * VIRTUAL_CELL);
+  const rAy = Math.round((snap.p1.py - 0.5 - topWorldRow) * VIRTUAL_CELL);
+  drawPixelCircle(v, rAx, rAy - 1, 14, opts?.accentColor || '#F4604F', 1);
+  const spr = getExoRigPixelSprite({
+    chassis: snap.p1.chassis,
+    upgrades: BASE_MP_UPGRADES,
+    rigLevel: 1,
+    pose: snap.p1.pose,
+    animFrame: fastAnim8,
+    aimDir: snap.p1.aimDir,
+    facing: snap.p1.facing,
+    tintColor: snap.p1.hurt ? '#F43F5E' : undefined,
+  });
+  v.drawImage(spr, rAx - 18, rAy - 18);
+
+  if (snap.attackFlash && snap.attackFlash > 0) {
+    v.fillStyle = 'rgba(250, 204, 21, 0.25)';
+    v.fillRect(0, 0, vW, vH);
+    drawPixelText(v, `⚡ ATAQUE +${snap.attackFlash}`, vW * 0.5, 10, '#FACC15', {
+      outline: '#09090B',
+      align: 'center',
+    });
+  } else if (snap.finished) {
+    v.fillStyle = 'rgba(12, 6, 10, 0.65)';
+    v.fillRect(0, 0, vW, vH);
+    drawPixelText(v, '✖ CAÍDO', vW * 0.5, vH * 0.5 - 4, '#F43F5E', {
+      outline: '#09090B',
+      align: 'center',
+      scale: 2,
+    });
+  } else if (opts?.label) {
+    drawPixelText(v, opts.label, 4, 4, '#E4E4E7', { outline: '#09090B', align: 'left' });
+  }
+
+  v.restore();
+
+  ctx.save();
+  ctx.imageSmoothingEnabled = false;
+  ctx.clearRect(0, 0, width, height);
+  ctx.drawImage(buf, 0, 0, width, height);
+
+  // Subtle CRT scanlines
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.16)';
+  for (let sy = 0; sy < height; sy += 3) {
+    ctx.fillRect(0, sy, width, 1);
+  }
+  ctx.restore();
+}
+
+/**
+ * Full shared-shaft Co-op renderer for the Online Guest device (renders Host's streamed shaft
+ * centered on P2 while displaying BOTH P1 & P2 live with stasis pods and offscreen markers).
+ */
+export function renderCoopGuestViewport(
+  ctx: CanvasRenderingContext2D,
+  snap: CompactViewportSnapshot,
+  width: number,
+  height: number,
+  timeSec: number,
+  visualSettings: VisualSettings = DEFAULT_VISUALS,
+  rmbDrag?: RmbDragPreview | null,
+  grapplePreview?: GrappleDragPreview | null
+): void {
+  const vH = getVirtualHeight(width, height);
+  const [buf, v] = ensureVirtualBuffer(VIRTUAL_W, vH);
+
+  const selfActor = snap.p2 || snap.p1;
+  const visibleRows = vH / VIRTUAL_CELL;
+  const anchorY = clampCameraAnchorY(visualSettings.cameraAnchorY, DEFAULT_PC_CAMERA_ANCHOR_Y);
+  const topWorldRow = selfActor.py - 0.5 - visibleRows * anchorY;
+  const leftWorldCol = getLeftWorldCol(selfActor.px);
+
+  let stratum = STRATA[0];
+  for (const s of STRATA) {
+    if (snap.depth >= s.depthStart) stratum = s;
+  }
+
+  v.save();
+  v.imageSmoothingEnabled = false;
+  v.fillStyle = stratum.bg;
+  v.fillRect(0, 0, VIRTUAL_W, vH);
+
+  // Retaining side walls
+  v.fillStyle = stratum.wallBg;
+  v.fillRect(0, 0, VIRTUAL_WALL, vH);
+  v.fillRect(VIRTUAL_W - VIRTUAL_WALL, 0, VIRTUAL_WALL, vH);
+  v.fillStyle = stratum.wallBorder;
+  v.fillRect(VIRTUAL_WALL - 2, 0, 2, vH);
+  v.fillRect(VIRTUAL_W - VIRTUAL_WALL, 0, 2, vH);
+
+  v.save();
+  v.beginPath();
+  v.rect(VIRTUAL_WALL, 0, VIRTUAL_PLAY_W, vH);
+  v.clip();
+
+  const anim4 = Math.floor(timeSec * 6) & 3;
+  const fastAnim4 = Math.floor(timeSec * 14) & 3;
+  const fastAnim8 = Math.floor(timeSec * 12) & 7;
+
+  for (let i = 0; i < snap.rows.length; i++) {
+    const worldR = snap.topRow + i;
+    const by = Math.round((worldR - topWorldRow) * VIRTUAL_CELL);
+    if (by < -VIRTUAL_CELL || by > vH + VIRTUAL_CELL) continue;
+    const rowStr = snap.rows[i];
+    if (!rowStr) continue;
+    for (let c = 0; c < GRID_COLS; c++) {
+      if (c + 1 < leftWorldCol || c > leftWorldCol + VISIBLE_COLS) continue;
+      const code = rowStr.slice(c * 2, c * 2 + 2);
+      const bx = Math.round(worldColToVX(c, leftWorldCol));
+      drawCompactShaftCell(v, code, bx, by, worldR, c, stratum, anim4, fastAnim4);
+    }
+  }
+
+  // Draw P1 (Host) & P2 (Guest/Local) inside the same shaft!
+  drawCompactActor(v, snap.p1, topWorldRow, leftWorldCol, timeSec, '#EE4E34', fastAnim8);
+  if (snap.p2) {
+    drawCompactActor(v, snap.p2, topWorldRow, leftWorldCol, timeSec, '#22D3EE', fastAnim8);
+  }
+
+  // Offscreen indicator for P1 if far above/below
+  const p1ScreenY = Math.round((snap.p1.py - 0.5 - topWorldRow) * VIRTUAL_CELL);
+  const p1ScreenX = Math.max(VIRTUAL_WALL + 28, Math.min(VIRTUAL_W - VIRTUAL_WALL - 28, Math.round(worldColToVX(snap.p1.px + 0.5, leftWorldCol))));
+  if (p1ScreenY < 6) {
+    const diffM = Math.max(1, Math.round(selfActor.py - snap.p1.py));
+    v.fillStyle = 'rgba(9, 10, 16, 0.9)';
+    v.fillRect(p1ScreenX - 28, 4, 56, 11);
+    drawPixelText(v, `▲ ${snap.p1.label} -${diffM}m`, p1ScreenX, 7, snap.p1.downed > 0 ? '#F43F5E' : '#FACC15', {
+      align: 'center',
+    });
+  } else if (p1ScreenY > vH - 6) {
+    const diffM = Math.max(1, Math.round(snap.p1.py - selfActor.py));
+    v.fillStyle = 'rgba(9, 10, 16, 0.9)';
+    v.fillRect(p1ScreenX - 28, vH - 16, 56, 11);
+    drawPixelText(v, `▼ ${snap.p1.label} +${diffM}m`, p1ScreenX, vH - 13, snap.p1.downed > 0 ? '#F43F5E' : '#FACC15', {
+      align: 'center',
+    });
+  }
+
+  // Drag swap reticle if dragging
+  if (rmbDrag) {
+    const rx = Math.round(worldColToVX(rmbDrag.c, leftWorldCol));
+    const ry = Math.round((rmbDrag.r - topWorldRow) * VIRTUAL_CELL);
+    const tx = Math.round(worldColToVX(rmbDrag.targetC, leftWorldCol));
+    const ty = Math.round((rmbDrag.targetR - topWorldRow) * VIRTUAL_CELL);
+    drawPixelReticle(v, rx, ry, '#FACC15');
+    drawPixelReticle(v, tx, ty, '#38BDF8');
+  }
+  if (grapplePreview) {
+    const gx = Math.round(worldColToVX(grapplePreview.targetC, leftWorldCol));
+    const gy = Math.round((grapplePreview.targetR - topWorldRow) * VIRTUAL_CELL);
+    drawPixelReticle(v, gx, gy, grapplePreview.mode === 'PULL_TO_FRONT' ? '#FACC15' : '#38BDF8');
+    drawPixelText(
+      v,
+      grapplePreview.label,
+      gx + VIRTUAL_CELL * 0.5,
+      Math.max(8, gy - 8),
+      grapplePreview.mode === 'PULL_TO_FRONT' ? '#FACC15' : '#38BDF8',
+      { outline: '#09090B', align: 'center' }
+    );
+  }
+
+  v.restore();
+  v.restore();
+
+  ctx.save();
+  ctx.imageSmoothingEnabled = false;
+  ctx.clearRect(0, 0, width, height);
+  ctx.drawImage(buf, 0, 0, width, height);
+  if (visualSettings.crtMode !== 'OFF') {
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.1)';
+    for (let sy = 0; sy < height; sy += 4) {
+      ctx.fillRect(0, sy, width, 1);
+    }
+  }
   ctx.restore();
 }

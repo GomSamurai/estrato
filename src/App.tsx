@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ArchiveSave, ChassisId, CrtMode, GameMode, KeyBindings, MaterialBag, RunSummary, ScreenView, TrialId, VisualSettings } from './types/game';
+import { ArchiveSave, ChassisId, CrtMode, GameMode, KeyBindings, MaterialBag, MultiplayerSubMode, RunSummary, ScreenView, TrialId, VisualSettings } from './types/game';
 import { generateRandomSeedCode, getDailySeedCode } from './engine/rng';
 import {
   applyRunResultToArchive,
@@ -17,13 +17,29 @@ import { loadKeyBindings, saveKeyBindings } from './storage/controls';
 import { soundEngine } from './engine/audio';
 import { TitleScreen } from './components/TitleScreen';
 import { GameCanvas } from './components/GameCanvas';
-import { DuelView } from './components/DuelView';
+import { MultiplayerArena } from './components/MultiplayerArena';
 import { ArchiveHub } from './components/ArchiveHub';
 import { CinematicIntro } from './components/CinematicIntro';
 
+function readRoomInviteFromUrl(): { room?: string; subMode?: MultiplayerSubMode } {
+  if (typeof window === 'undefined') return {};
+  const params = new URLSearchParams(window.location.search);
+  const r = params.get('room')?.trim();
+  const mp = params.get('mp')?.trim() as MultiplayerSubMode | undefined;
+  return {
+    room: r || undefined,
+    subMode: mp === 'COOP' || mp === 'VERSUS_SURVIVAL' || mp === 'VERSUS_TIMED' ? mp : undefined,
+  };
+}
+
 export default function App() {
+  const initialInvite = readRoomInviteFromUrl();
   const [visualSettings, setVisualSettings] = useState<VisualSettings>(() => loadVisualSettings());
-  const [screen, setScreen] = useState<ScreenView>(() => (visualSettings.skipIntro ? 'TITLE' : 'INTRO'));
+  const [screen, setScreen] = useState<ScreenView>(() =>
+    initialInvite.room ? 'DUEL' : visualSettings.skipIntro ? 'TITLE' : 'INTRO'
+  );
+  const [inviteRoomCode] = useState<string | undefined>(initialInvite.room);
+  const [inviteSubMode] = useState<MultiplayerSubMode | undefined>(initialInvite.subMode);
   const [archiveInitialTab, setArchiveInitialTab] = useState<'SHOP' | 'CHASSIS' | 'ARTIFACTS'>('SHOP');
   const [mode, setMode] = useState<GameMode>('CAMPAIGN');
   const [seed, setSeed] = useState<string>(() => generateRandomSeedCode());
@@ -229,12 +245,14 @@ export default function App() {
 
   if (screen === 'DUEL') {
     return (
-      <DuelView
+      <MultiplayerArena
         key={runCounter}
         seed={seed}
         chassis={archive.selectedChassis}
         archive={archive}
         visualSettings={visualSettings}
+        initialRoomCode={inviteRoomCode}
+        initialSubMode={inviteSubMode}
         onCycleCrtMode={cycleCrtMode}
         soundEnabled={soundEnabled}
         onToggleSound={toggleSound}

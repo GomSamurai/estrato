@@ -7,6 +7,7 @@ import {
   CellState,
   ChassisId,
   CLIMB_HOLD_FRAMES,
+  CoopPartnerState,
   COYOTE_CRUSH_FRAMES,
   DASH_COOLDOWN_FRAMES,
   DETONATING_FRAMES,
@@ -88,6 +89,14 @@ export interface InputState {
   gadget2Pressed?: boolean;
   gadget3Pressed?: boolean;
 }
+
+export type PartnerCellAction =
+  | { type: 'DRILL_AT'; r: number; c: number }
+  | { type: 'SWAP_AT'; r: number; c: number; dx: -1 | 0 | 1; dy: -1 | 0 | 1 }
+  | { type: 'TETHER_AT'; r: number; c: number; mode?: GrappleMode }
+  | { type: 'DETONATE'; r?: number; c?: number }
+  | { type: 'DASH'; dir: -1 | 1 }
+  | { type: 'PARRY' };
 
 export interface BreachOffer {
   options: { moduleId: string; isUpgrade: boolean; isOvercharge?: boolean }[];
@@ -530,6 +539,12 @@ export class EstratoSimulation {
   public overheadCounterHeat = 0;
   public overheadCounterCooldown = 0;
   private overheadHeatDecayTimer = 0;
+  public coopPartner: CoopPartnerState | null = null;
+  public p1DownedTimer = 0;
+  public p1DownedCause: 'APLASTAMIENTO' | 'ASFIXIA' | 'SINGULARIDAD' = 'APLASTAMIENTO';
+  public coopSynergyCount = 0;
+  public coopRescueCount = 0;
+  private coopDownedFinalizing = false;
   public recentArtifactBanner: {
     id: ArtifactId;
     name: string;
@@ -1570,6 +1585,527 @@ export class EstratoSimulation {
     const ddaTempoBonus = 1 + (this.dynamicDescentSpeedMult - 1) * 0.25;
     const odMult = this.overdriveTimer > 0 ? 1.15 : 1;
     return this.getChassisDef().moveSpeedMult * (1 + upg.thrusterTier * 0.05 + lvlBonus) * ddaTempoBonus * odMult;
+  }
+
+  public enableCoopPartner(chassis: ChassisId, label = 'P2'): void {
+    const startRow = Math.max(0, this.gridRow);
+    const p1Col = Math.max(0, Math.min(GRID_COLS - 1, this.gridCol));
+    let spawnCol = p1Col + 2 < GRID_COLS - 1 ? p1Col + 2 : Math.max(1, p1Col - 2);
+    if (spawnCol === p1Col) spawnCol = p1Col > 2 ? p1Col - 1 : p1Col + 1;
+
+    this.setCell(startRow, spawnCol, makeEmptyCell());
+    if (startRow > 0) this.setCell(startRow - 1, spawnCol, makeEmptyCell());
+    if (this.getCell(startRow + 1, spawnCol).state === 'EMPTY') {
+      const floor = makeEmptyCell();
+      floor.state = 'SOLID';
+      floor.kind = 'SOLID';
+      floor.color = 0;
+      this.setCell(startRow + 1, spawnCol, floor);
+    }
+
+    const chDef = CHASSIS_LIST.find((c) => c.id === chassis) || CHASSIS_LIST[0];
+    this.coopPartner = {
+      px: spawnCol,
+      py: startRow + 1,
+      vx: 0,
+      vy: 0,
+      gridCol: spawnCol,
+      gridRow: startRow,
+      targetCol: spawnCol,
+      targetRow: startRow,
+      facing: spawnCol >= p1Col ? -1 : 1,
+      aimDir: 'DOWN',
+      chassis,
+      label,
+      oxygen: chDef.maxOxygen,
+      maxOxygen: chDef.maxOxygen,
+      state: 'idle',
+      downedTimer: 0,
+      invulnTimer: 45,
+      hurtFlashTimer: 0,
+      dashCooldown: 0,
+      dashTimer: 0,
+      tetherCooldown: 0,
+      climbStamina: 100,
+      climbStaminaDelay: 0,
+      isClimbing: false,
+      slamDiving: false,
+      actionPose: null,
+      actionPoseTimer: 0,
+      drills: 0,
+      rescues: 0,
+      swaps: 0,
+      activeBeam: null,
+    };
+  }
+
+  public respawnForTimedMode(): void {
+    this.finished = false;
+    this.summary = null;
+    this.p1DownedTimer = 0;
+    this.coyoteCrushTimer = 0;
+    this.coyoteCrushCellPos = null;
+    this.invulnTimer = 90;
+    this.oxygen = Math.max(75, Math.round(this.maxOxygen * 0.8));
+    this.inLastBreath = false;
+    this.lastBreathTimer = 0;
+    const pr = Math.max(0, Math.floor(this.py - 0.45));
+    const pc = Math.max(1, Math.min(GRID_COLS - 2, this.gridCol));
+    for (let rr = Math.max(0, pr - 2); rr <= pr; rr++) {
+      const c = this.getCell(rr, pc);
+      if (c.state === 'FALLING' || c.state !== 'EMPTY') {
+        this.setCell(rr, pc, makeEmptyCell());
+      }
+    }
+    this.recomputeClustersAndSupport();
+    this.addFloatingText(this.px + 0.5, this.py - 1.2, 'REAPARICIÓN TÁCTICA', '+80% O₂', '#38BDF8');
+  }
+
+  public drillCellForPartner(r: number, c: number, partner: CoopPartnerState): boolean {
+    if (r < this.minPrunedRow || c < 0 || c >= GRID_COLS) return false;
+    const target = this.getCell(r, c);
+    if (
+      target.state === 'EMPTY' ||
+      target.state === 'DETONATING' ||
+      target.state === 'IGNITING' ||
+      target.kind === 'RIVET' ||
+      target.kind === 'MONOLITH' ||
+      target.kind === 'BEDROCK' ||
+      target.kind === 'PHASE_KEY' ||
+      target.kind === 'ELEVATOR_GATE'
+    ) {
+      return false;
+    }
+    if (target.kind === 'OXYGEN') {
+      const ptDef = CHASSIS_LIST.find((ch) => ch.id === partner.chassis) || CHASSIS_LIST[0];
+      const heal = 16 + (ptDef.o2CapsuleBonus ?? 0);
+      this.setCell(r, c, makeEmptyCell());
+      partner.oxygen = Math.min(partner.maxOxygen, partner.oxygen + heal);
+      const sharedHeal = Math.round(heal * 0.6);
+      this.oxygen = Math.min(this.maxOxygen, this.oxygen + sharedHeal);
+      soundEngine.playOxygenPickup();
+      this.addFloatingText(c + 0.5, r, `+${heal}% O₂ (${partner.label})`, `+${sharedHeal}% P1`, '#38BDF8');
+      this.recomputeClustersAndSupport();
+      return true;
+    }
+    target.hp = Math.max(0, (target.hp || 1) - 1);
+    target.hitFlash = 5;
+    if (target.hp <= 0) {
+      const stratum = this.getStratumForRow(r);
+      const col = stratum.blockColors[Math.max(0, target.color || 0) % stratum.blockColors.length] || '#EE4E34';
+      this.recordMineralStats(target.kind || 'SOLID', r);
+      this.setCell(r, c, makeEmptyCell());
+      this.score += 10;
+      this.emitDestruction(r, c, col, 20, target.kind || 'SOLID');
+      soundEngine.playDrill(false, 1);
+      this.recomputeClustersAndSupport();
+      this.checkIgnitions(1);
+    } else {
+      soundEngine.playDrill(true, 1);
+      this.spawnParticles(c + 0.5, r + 0.5, '#FACC15', 4);
+    }
+    return true;
+  }
+
+  private trySwapCellsForPartner(r1: number, c1: number, dx: -1 | 0 | 1, dy: -1 | 0 | 1): boolean {
+    const r2 = r1 + dy;
+    const c2 = c1 + dx;
+    if (r1 < this.minPrunedRow || r2 < this.minPrunedRow || c1 < 0 || c1 >= GRID_COLS || c2 < 0 || c2 >= GRID_COLS) {
+      return false;
+    }
+    const cell1 = this.getCell(r1, c1);
+    const cell2 = this.getCell(r2, c2);
+    if (
+      cell1.state === 'IGNITING' ||
+      cell1.state === 'DETONATING' ||
+      cell1.state === 'FALLING' ||
+      cell2.state === 'IGNITING' ||
+      cell2.state === 'DETONATING' ||
+      cell2.state === 'FALLING'
+    ) {
+      return false;
+    }
+    if (!isSwappableKind(cell1.kind) || !isSwappableKind(cell2.kind)) return false;
+    if (cell1.state === 'EMPTY' && cell2.state === 'EMPTY') return false;
+
+    this.setCell(r1, c1, { ...cell2, swapFromRow: r2, swapFromCol: c2, swapProgress: 0, state: cell2.state === 'EMPTY' ? 'EMPTY' : 'SWAPPING' });
+    this.setCell(r2, c2, { ...cell1, swapFromRow: r1, swapFromCol: c1, swapProgress: 0, state: cell1.state === 'EMPTY' ? 'EMPTY' : 'SWAPPING' });
+    soundEngine.playSwap(c1);
+    this.recomputeClustersAndSupport();
+    this.checkIgnitions(1);
+    return true;
+  }
+
+  public stepCoopPartner(input: InputState, cellAction?: PartnerCellAction): void {
+    const pt = this.coopPartner;
+    if (!pt || this.finished) return;
+
+    if (pt.invulnTimer > 0) pt.invulnTimer--;
+    if (pt.hurtFlashTimer > 0) pt.hurtFlashTimer--;
+    if (pt.dashCooldown > 0) pt.dashCooldown--;
+    if (pt.dashTimer > 0) pt.dashTimer--;
+    if (pt.tetherCooldown > 0) pt.tetherCooldown--;
+    if (pt.climbStaminaDelay > 0) {
+      pt.climbStaminaDelay--;
+    } else if (pt.climbStamina < 100) {
+      pt.climbStamina = Math.min(100, pt.climbStamina + 0.35);
+    }
+    if (pt.actionPoseTimer > 0) {
+      pt.actionPoseTimer--;
+      if (pt.actionPoseTimer <= 0) pt.actionPose = null;
+    }
+    if (pt.activeBeam) {
+      pt.activeBeam.life--;
+      if (pt.activeBeam.life <= 0) pt.activeBeam = null;
+    }
+
+    // Downed stasis & mutual rescue checks
+    if (pt.state === 'downed') {
+      pt.downedTimer--;
+      const distToP1 = Math.hypot(pt.px - this.px, pt.py - this.py);
+      if (this.p1DownedTimer === 0 && distToP1 <= 2.2) {
+        pt.state = 'idle';
+        pt.downedTimer = 0;
+        pt.oxygen = Math.max(pt.oxygen, Math.round(pt.maxOxygen * 0.5));
+        pt.invulnTimer = 75;
+        this.coopRescueCount++;
+        soundEngine.playParry();
+        this.addFloatingText(pt.px + 0.5, pt.py - 1.2, `¡${pt.label} REANIMADO!`, '+50% O₂', '#A3E635');
+        return;
+      }
+      if (pt.downedTimer <= 0 || this.p1DownedTimer > 0) {
+        this.coopDownedFinalizing = true;
+        this.triggerDeath('APLASTAMIENTO');
+        this.coopDownedFinalizing = false;
+      }
+      return;
+    }
+
+    // Check if P1 is downed and P2 rescues P1
+    if (this.p1DownedTimer > 0) {
+      const distToP1 = Math.hypot(pt.px - this.px, pt.py - this.py);
+      if (distToP1 <= 2.2) {
+        this.p1DownedTimer = 0;
+        this.oxygen = Math.max(this.oxygen, Math.round(this.maxOxygen * 0.5));
+        this.invulnTimer = 75;
+        pt.rescues++;
+        this.coopRescueCount++;
+        soundEngine.playParry();
+        this.addFloatingText(this.px + 0.5, this.py - 1.2, '¡P1 REANIMADO!', '+50% O₂', '#A3E635');
+      }
+    }
+
+    // Safety tether if partner drifts too far (> 10 rows) from P1
+    if (Math.abs(pt.py - this.py) > 10.5) {
+      const safeRow = Math.max(0, Math.floor(this.py - 0.45));
+      const p1Col = Math.max(1, Math.min(GRID_COLS - 2, Math.round(this.px)));
+      const sideCol = p1Col < GRID_COLS - 2 ? p1Col + 1 : p1Col - 1;
+      this.setCell(safeRow, sideCol, makeEmptyCell());
+      pt.activeBeam = {
+        fromX: pt.px + 0.5,
+        fromY: pt.py - 0.5,
+        toX: sideCol + 0.5,
+        toY: safeRow + 0.5,
+        color: '#22D3EE',
+        life: 16,
+      };
+      pt.px = sideCol;
+      pt.py = safeRow + 1;
+      pt.gridCol = sideCol;
+      pt.targetCol = sideCol;
+      pt.gridRow = safeRow;
+      pt.targetRow = safeRow;
+      pt.vy = 0;
+      pt.state = 'idle';
+      this.addFloatingText(sideCol + 0.5, safeRow - 0.3, `ENLACE ${pt.label}`, undefined, '#22D3EE');
+    }
+
+    // Partner oxygen drain (paused during tutorial / overdrive)
+    if (this.tutorialStep === 0 && this.overdriveTimer <= 0) {
+      const stratum = this.getStratumForRow(Math.floor(pt.py));
+      const pRowNow = Math.max(0, Math.floor(pt.py - 0.45));
+      const pColNow = Math.max(0, Math.min(GRID_COLS - 1, Math.round(pt.px)));
+      const inWater = this.fluids
+        ? this.fluids.sampleAtWorld(pColNow + 0.5, pRowNow + 0.5).kind === F_WATER &&
+          this.fluids.sampleAtWorld(pColNow + 0.5, pRowNow + 0.5).density > 0.25
+        : false;
+      const drainMult = inWater ? 2.4 : 0.92;
+      pt.oxygen = Math.max(0, pt.oxygen - stratum.oxygenDrain * drainMult * DT);
+      if (pt.oxygen <= 0) {
+        if (this.p1DownedTimer > 0) {
+          this.coopDownedFinalizing = true;
+          this.triggerDeath('ASFIXIA');
+          this.coopDownedFinalizing = false;
+        } else {
+          pt.state = 'downed';
+          pt.downedTimer = 1080;
+          soundEngine.playFallImpact(0.9, pColNow);
+          this.addFloatingText(pt.px + 0.5, pt.py - 1.2, `¡${pt.label} SIN O₂!`, 'RESCATE 18s', '#F43F5E');
+        }
+        return;
+      }
+    }
+
+    const ptDef = CHASSIS_LIST.find((c) => c.id === pt.chassis) || CHASSIS_LIST[0];
+    const phasesIgniting = ptDef.phasesThroughIgniting;
+
+    // Collect O2 capsule if standing on one
+    const curR = Math.max(0, Math.floor(pt.py - 0.45));
+    const curC = Math.max(0, Math.min(GRID_COLS - 1, Math.round(pt.px)));
+    const curCell = this.getCell(curR, curC);
+    if (curCell.kind === 'OXYGEN' && curCell.state !== 'EMPTY') {
+      this.setCell(curR, curC, makeEmptyCell());
+      const heal = 16 + (ptDef.o2CapsuleBonus ?? 0);
+      pt.oxygen = Math.min(pt.maxOxygen, pt.oxygen + heal);
+      const sharedHeal = Math.round(heal * 0.6);
+      this.oxygen = Math.min(this.maxOxygen, this.oxygen + sharedHeal);
+      soundEngine.playOxygenPickup();
+      this.addFloatingText(curC + 0.5, curR, `+${heal}% O₂ (${pt.label})`, `+${sharedHeal}% P1`, '#38BDF8');
+      this.recomputeClustersAndSupport();
+    }
+
+    // Handle direct cellAction (from Guest touch or Bot AI)
+    if (cellAction) {
+      if (cellAction.type === 'PARRY') {
+        for (let rr = curR - 1; rr >= Math.max(this.minPrunedRow, curR - 2); rr--) {
+          const blk = this.getCell(rr, curC);
+          if (this.isLethalFallingBlock(blk)) {
+            const stack = this.countStackedFallingMassAbove(rr, curC);
+            if (stack === 1) {
+              this.setCell(rr, curC, makeEmptyCell());
+              pt.invulnTimer = Math.max(pt.invulnTimer, 10);
+              pt.actionPose = 'PARRY_SLASH';
+              pt.actionPoseTimer = 10;
+              this.parries++;
+              soundEngine.playParry();
+              this.fx.spawnParrySlash(curC + 0.5, rr + 0.5, pt.facing);
+              this.addFloatingText(curC + 0.5, rr, `PARRY ${pt.label}!`, undefined, '#22D3EE');
+              this.recomputeClustersAndSupport();
+            }
+            break;
+          }
+        }
+      } else if (cellAction.type === 'DETONATE') {
+        if (cellAction.r !== undefined && cellAction.c !== undefined) {
+          this.detonateConnectedGroup(cellAction.r, cellAction.c);
+        } else {
+          this.forceDetonateAll();
+        }
+      } else if (cellAction.type === 'DRILL_AT') {
+        if (
+          Math.abs(cellAction.r - curR) + Math.abs(cellAction.c - curC) <= 2 &&
+          this.drillCellForPartner(cellAction.r, cellAction.c, pt)
+        ) {
+          pt.drills++;
+          pt.actionPose = 'DRILL_STRIKE';
+          pt.actionPoseTimer = 8;
+        }
+      } else if (cellAction.type === 'SWAP_AT') {
+        if (
+          Math.hypot(cellAction.c - curC, cellAction.r - curR) <= 4.5 &&
+          this.trySwapCellsForPartner(cellAction.r, cellAction.c, cellAction.dx, cellAction.dy)
+        ) {
+          pt.swaps++;
+          pt.actionPose = 'SWAP_CAST';
+          pt.actionPoseTimer = 8;
+        }
+      } else if (cellAction.type === 'TETHER_AT' && pt.tetherCooldown === 0 && pt.climbStamina >= 20) {
+        const { r: tr, c: tc, mode } = cellAction;
+        if (Math.hypot(tc - curC, tr - curR) <= 5.5 && tr >= this.minPrunedRow && tc >= 0 && tc < GRID_COLS) {
+          const destR =
+            mode === 'ZIP_ONTOP' && isPassableForPlayer(this.getCell(tr - 1, tc), phasesIgniting)
+              ? tr - 1
+              : isPassableForPlayer(this.getCell(tr, tc), phasesIgniting)
+                ? tr
+                : curR;
+          const destC = destR !== curR || tc !== curC ? tc : curC;
+          if (isPassableForPlayer(this.getCell(destR, destC), phasesIgniting)) {
+            pt.tetherCooldown = 120;
+            pt.climbStamina = Math.max(0, pt.climbStamina - 24);
+            pt.climbStaminaDelay = 55;
+            pt.activeBeam = {
+              fromX: pt.px + 0.5,
+              fromY: pt.py - 0.5,
+              toX: tc + 0.5,
+              toY: tr + 0.5,
+              color: '#22D3EE',
+              life: 14,
+            };
+            pt.px = destC;
+            pt.py = destR + 1;
+            pt.targetCol = destC;
+            pt.targetRow = destR;
+            pt.gridCol = destC;
+            pt.gridRow = destR;
+            pt.actionPose = 'GRAPPLE_REEL';
+            pt.actionPoseTimer = 12;
+            soundEngine.playClimb();
+          }
+        }
+      } else if (cellAction.type === 'DASH' && pt.dashCooldown === 0) {
+        input = { ...input, left: cellAction.dir < 0, right: cellAction.dir > 0, dashPressed: true };
+      }
+    }
+
+    // Horizontal movement, 1-block climb & Dash
+    const moveDir: -1 | 0 | 1 = input.left && !input.right ? -1 : input.right && !input.left ? 1 : 0;
+    if (moveDir !== 0) pt.facing = moveDir;
+
+    if (input.dashPressed && pt.dashCooldown === 0) {
+      const dDir = moveDir !== 0 ? moveDir : pt.facing;
+      let destC = curC;
+      for (let step = 1; step <= 2; step++) {
+        const nc = curC + dDir * step;
+        if (nc >= 0 && nc < GRID_COLS && isPassableForPlayer(this.getCell(curR, nc), phasesIgniting)) {
+          destC = nc;
+        } else {
+          break;
+        }
+      }
+      if (destC !== curC) {
+        pt.targetCol = destC;
+        pt.gridCol = destC;
+        pt.px = destC;
+        pt.dashCooldown = DASH_COOLDOWN_FRAMES;
+        pt.dashTimer = 10;
+        pt.invulnTimer = Math.max(pt.invulnTimer, 10);
+        pt.actionPose = 'DASH';
+        pt.actionPoseTimer = 10;
+        soundEngine.playDash();
+      }
+    } else if (moveDir !== 0) {
+      const nextC = pt.targetCol + moveDir;
+      if (Math.abs(pt.px - pt.targetCol) <= 0.18 && nextC >= 0 && nextC < GRID_COLS) {
+        if (isPassableForPlayer(this.getCell(curR, nextC), phasesIgniting)) {
+          pt.targetCol = nextC;
+          pt.gridCol = nextC;
+        } else if (
+          !input.drillPressed &&
+          curR > 0 &&
+          isPassableForPlayer(this.getCell(curR - 1, curC), phasesIgniting) &&
+          isPassableForPlayer(this.getCell(curR - 1, nextC), phasesIgniting)
+        ) {
+          pt.targetCol = nextC;
+          pt.gridCol = nextC;
+          pt.targetRow = curR - 1;
+          pt.gridRow = curR - 1;
+          pt.py = curR;
+          pt.isClimbing = true;
+        }
+      }
+    }
+
+    // Smooth horizontal lerp
+    const diffX = pt.targetCol - pt.px;
+    const stepX = PLAYER_SPEED_CELLS_PER_SEC * ptDef.moveSpeedMult * DT;
+    if (Math.abs(diffX) <= stepX) {
+      pt.px = pt.targetCol;
+      pt.vx = 0;
+    } else {
+      pt.px += Math.sign(diffX) * stepX;
+      pt.vx = Math.sign(diffX) * stepX;
+    }
+
+    // Partner Drill, Swap, Detonate
+    if (input.drillPressed) {
+      const sideCol = Math.max(0, Math.min(GRID_COLS - 1, curC + moveDir));
+      const drillSide = !input.up && !input.down && moveDir !== 0 && this.getCell(curR, sideCol).state !== 'EMPTY';
+      const dRow = input.up ? curR - 1 : drillSide ? curR : curR + 1;
+      const dCol = input.up ? curC : input.down ? curC : drillSide ? sideCol : curC;
+      if (this.drillCellForPartner(dRow, dCol, pt)) {
+        pt.drills++;
+        pt.actionPose = 'DRILL_STRIKE';
+        pt.actionPoseTimer = 8;
+      }
+    }
+    if (input.swapLeftPressed) {
+      if (
+        this.trySwapCellsForPartner(curR + 1, curC, -1, 0) ||
+        this.trySwapCellsForPartner(curR, curC + pt.facing, -1, 0)
+      ) {
+        pt.swaps++;
+        pt.actionPose = 'SWAP_CAST';
+        pt.actionPoseTimer = 8;
+      }
+    }
+    if (input.swapRightPressed) {
+      if (
+        this.trySwapCellsForPartner(curR + 1, curC, 1, 0) ||
+        this.trySwapCellsForPartner(curR, curC + pt.facing, 1, 0)
+      ) {
+        pt.swaps++;
+        pt.actionPose = 'SWAP_CAST';
+        pt.actionPoseTimer = 8;
+      }
+    }
+    if (input.detonatePressed) {
+      this.forceDetonateAll();
+    }
+
+    // Gravity for partner
+    const supportR = Math.floor(pt.py + 1e-4);
+    const hasSupport = !isPassableForPlayer(this.getCell(supportR, pt.targetCol), phasesIgniting);
+    if (!hasSupport) {
+      pt.state = 'falling';
+      pt.isClimbing = false;
+      pt.slamDiving = Boolean(input.slamHeld);
+      const maxFall = pt.slamDiving ? FALL_SPEED_SLAM : FALL_SPEED_NORMAL;
+      pt.vy = Math.min(maxFall, pt.vy + 26 * DT);
+      pt.py += pt.vy * DT;
+      const landingFloor = Math.floor(pt.py);
+      if (!isPassableForPlayer(this.getCell(landingFloor, pt.targetCol), phasesIgniting)) {
+        pt.py = landingFloor;
+        pt.vy = 0;
+        pt.state = 'idle';
+        pt.slamDiving = false;
+      }
+    } else {
+      pt.vy = 0;
+      pt.isClimbing = false;
+      pt.state = Math.abs(pt.vx) > 0.01 ? 'moving' : 'idle';
+    }
+    pt.gridRow = Math.max(0, Math.floor(pt.py - 0.45));
+    pt.targetRow = pt.gridRow;
+
+    // Overhead parry / crush collision on partner
+    const checkR = pt.gridRow;
+    const checkC = pt.gridCol;
+    const headAbove = this.getCell(checkR - 1, checkC);
+    const headInside = this.getCell(checkR, checkC);
+    const crushingCell = this.isLethalFallingBlock(headInside)
+      ? { r: checkR, c: checkC, cell: headInside }
+      : this.isLethalFallingBlock(headAbove) && (headAbove.fallOffset || 0) > 0.55
+        ? { r: checkR - 1, c: checkC, cell: headAbove }
+        : null;
+
+    if (crushingCell && pt.invulnTimer === 0) {
+      const stack = this.countStackedFallingMassAbove(crushingCell.r, crushingCell.c);
+      if (input.up && stack === 1) {
+        this.setCell(crushingCell.r, crushingCell.c, makeEmptyCell());
+        pt.invulnTimer = 8;
+        pt.actionPose = 'PARRY_SLASH';
+        pt.actionPoseTimer = 10;
+        this.parries++;
+        soundEngine.playParry();
+        this.fx.spawnParrySlash(checkC + 0.5, crushingCell.r + 0.5, pt.facing);
+        this.addFloatingText(checkC + 0.5, crushingCell.r, `PARRY ${pt.label}!`, undefined, '#22D3EE');
+        this.recomputeClustersAndSupport();
+      } else {
+        this.setCell(crushingCell.r, crushingCell.c, makeEmptyCell());
+        this.recomputeClustersAndSupport();
+        if (this.p1DownedTimer > 0) {
+          this.coopDownedFinalizing = true;
+          this.triggerDeath('APLASTAMIENTO');
+          this.coopDownedFinalizing = false;
+        } else {
+          pt.state = 'downed';
+          pt.downedTimer = 1080;
+          pt.hurtFlashTimer = 16;
+          soundEngine.playFallImpact(0.95, checkC);
+          this.addFloatingText(pt.px + 0.5, pt.py - 1.2, `¡${pt.label} ABATIDO!`, 'ACÉRCATE 18s', '#F43F5E');
+        }
+      }
+    }
   }
 
   public getEffectiveParryFrames(): number {
@@ -3249,6 +3785,16 @@ export class EstratoSimulation {
   public beginTickAndCheckInputs(input: InputState): boolean {
     if (this.finished) return false;
 
+    if (this.p1DownedTimer > 0) {
+      this.p1DownedTimer--;
+      if ((this.coopPartner && this.coopPartner.state === 'downed') || this.p1DownedTimer <= 0) {
+        this.coopDownedFinalizing = true;
+        this.triggerDeath(this.p1DownedCause);
+        this.coopDownedFinalizing = false;
+        return false;
+      }
+    }
+
     // Pause simulation during interactive Campaign Story Transmissions, Elevator Prompts, or In-Run Cinematics
     if (this.pendingStory || this.pendingElevator || this.pendingCinematic) {
       this.updateFX();
@@ -3319,7 +3865,10 @@ export class EstratoSimulation {
     if (Math.abs(this.camKickX) < 0.05) this.camKickX = 0;
     if (Math.abs(this.camKickY) < 0.05) this.camKickY = 0;
 
-    if (input.tetherPressed) {
+    if (this.p1DownedTimer > 0) {
+      this.bufferedAction = null;
+      this.bufferTimer = 0;
+    } else if (input.tetherPressed) {
       this.bufferedAction = 'TETHER';
       this.bufferTimer = INPUT_BUFFER_FRAMES;
     } else if (input.drillPressed) {
@@ -4108,6 +4657,7 @@ export class EstratoSimulation {
   }
 
   private updatePlayer(input: InputState): void {
+    if (this.p1DownedTimer > 0) return;
     const chassis = this.getChassisDef();
     const phasesIgniting = chassis.phasesThroughIgniting;
 
@@ -7154,6 +7704,10 @@ export class EstratoSimulation {
     if (this.tutorialStep > 0) this.tutorialO2Collected++;
     const heal = 16 + (this.getChassisDef().o2CapsuleBonus ?? 0);
     this.oxygen = Math.min(this.maxOxygen, this.oxygen + heal);
+    if (this.coopPartner && this.coopPartner.state !== 'downed') {
+      const p2Heal = Math.round(heal * 0.6);
+      this.coopPartner.oxygen = Math.min(this.coopPartner.maxOxygen, this.coopPartner.oxygen + p2Heal);
+    }
     if (this.hasRelic('REL_CRYO_VALVE')) {
       this.oxygenFreezeTimer = Math.max(this.oxygenFreezeTimer, 120);
     }
@@ -9150,6 +9704,19 @@ export class EstratoSimulation {
       this.stratum6CeilingRow -= chain * 2.2;
     }
 
+    // Co-op Synergy bonus when both operators clear clusters nearby!
+    if (
+      this.coopPartner &&
+      this.coopPartner.state !== 'downed' &&
+      this.p1DownedTimer === 0 &&
+      Math.abs(this.py - this.coopPartner.py) <= 6.5
+    ) {
+      this.oxygen = Math.min(this.maxOxygen, this.oxygen + 5);
+      this.coopPartner.oxygen = Math.min(this.coopPartner.maxOxygen, this.coopPartner.oxygen + 5);
+      this.coopSynergyCount++;
+      this.addFloatingText(c + 0.5, r - 0.3, 'SINERGIA CO-OP +5% O₂', undefined, '#22D3EE');
+    }
+
     // Duel Garbage Attack!
     if (this.config.mode === 'DUEL' && chain >= 2 && this.config.onGarbageSend) {
       this.config.onGarbageSend(chain - 1);
@@ -9803,6 +10370,7 @@ export class EstratoSimulation {
 
   private updateOxygen(): void {
     this.oxygenStateLabel = null;
+    if (this.p1DownedTimer > 0) return;
     // Pause O2 drain during Tutorial, Breach Chamber, Bifurcation, Stratum VI, or Anaerobics with active ignition
     if (this.tutorialStep > 0) return;
     if (this.inStratum6) return;
@@ -10960,6 +11528,33 @@ export class EstratoSimulation {
 
   private triggerDeath(cause: 'APLASTAMIENTO' | 'ASFIXIA' | 'SINGULARIDAD'): void {
     if (this.finished) return;
+    if (this.coopPartner && !this.coopDownedFinalizing && this.coopPartner.state !== 'downed') {
+      if (this.p1DownedTimer === 0) {
+        this.p1DownedTimer = 1080;
+        this.p1DownedCause = cause;
+        this.coyoteCrushTimer = 0;
+        this.coyoteCrushCellPos = null;
+        this.invulnTimer = 24;
+        const pRow = Math.max(0, Math.floor(this.py - 0.45));
+        const pCol = Math.max(0, Math.min(GRID_COLS - 1, Math.round(this.px)));
+        for (const rr of [pRow - 1, pRow]) {
+          const blk = this.getCell(rr, pCol);
+          if (this.isLethalFallingBlock(blk)) {
+            this.setCell(rr, pCol, makeEmptyCell());
+          }
+        }
+        soundEngine.playFallImpact(0.95, pCol);
+        this.addFloatingText(
+          this.px + 0.5,
+          this.py - 1.2,
+          '¡P1 ABATIDO!',
+          `ESPERANDO A ${this.coopPartner.label}`,
+          '#F43F5E'
+        );
+        this.recomputeClustersAndSupport();
+      }
+      return;
+    }
     this.finished = true;
     this.chromaFlashFrames = 4;
     soundEngine.playDeath();

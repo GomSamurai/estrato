@@ -939,3 +939,79 @@ export const LAST_BREATH_FRAMES = 165; // 2.75s clutch survival window
 export const DASH_COOLDOWN_FRAMES = 84; // 1.4s base
 export const OVERDRIVE_DURATION_FRAMES = 270; // 4.5s
 export const COLOR_SYMBOLS: ColorSymbol[] = ['CIRCLE', 'DIAGONALS', 'CHEVRON', 'CROSS', 'RETICLE'];
+
+export type MultiplayerSubMode = 'COOP' | 'VERSUS_SURVIVAL' | 'VERSUS_TIMED';
+export type MultiplayerConnection = 'BOT' | 'ONLINE' | 'LOCAL';
+export type BotDifficulty = 'NOVATO' | 'GEOLOGO' | 'ARQUITECTO';
+
+export interface CoopPartnerState {
+  px: number;
+  py: number;
+  vx: number;
+  vy: number;
+  gridCol: number;
+  gridRow: number;
+  targetCol: number;
+  targetRow: number;
+  facing: -1 | 1;
+  aimDir: AimDir;
+  chassis: ChassisId;
+  label: string;
+  oxygen: number;
+  maxOxygen: number;
+  state: 'idle' | 'moving' | 'falling' | 'downed';
+  downedTimer: number;
+  invulnTimer: number;
+  hurtFlashTimer: number;
+  dashCooldown: number;
+  dashTimer: number;
+  tetherCooldown: number;
+  climbStamina: number;
+  climbStaminaDelay: number;
+  isClimbing: boolean;
+  slamDiving: boolean;
+  actionPose: RigPose | null;
+  actionPoseTimer: number;
+  drills: number;
+  rescues: number;
+  swaps: number;
+  activeBeam: {
+    fromX: number;
+    fromY: number;
+    toX: number;
+    toY: number;
+    color: string;
+    life: number;
+  } | null;
+}
+
+export interface CompactActorSnap {
+  px: number;
+  py: number;
+  facing: -1 | 1;
+  aimDir: AimDir;
+  chassis: ChassisId;
+  label: string;
+  pose: RigPose;
+  o2: number;
+  downed: number;
+  hurt: boolean;
+  beam?: { fx: number; fy: number; tx: number; ty: number; col: string } | null;
+}
+
+export interface CompactViewportSnapshot {
+  topRow: number;
+  rows: string[];
+  p1: CompactActorSnap;
+  p2?: CompactActorSnap | null;
+  depth: number;
+  score: number;
+  o2: number;
+  od: number;
+  chain: number;
+  synergies?: number;
+  downedP1?: number;
+  finished?: boolean;
+  attackFlash?: number;
+  t: number;
+}
