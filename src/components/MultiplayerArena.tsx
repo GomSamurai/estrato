@@ -640,7 +640,7 @@ export const MultiplayerArena: React.FC<MultiplayerArenaProps> = ({
               sim2.step(in2);
             }
             if (tickCount % 3 === 0) {
-              rivalSnapRef.current = encodeCompactViewport(sim2, sim2.py - 0.5, 4, {
+              rivalSnapRef.current = encodeCompactViewport(sim2, sim2.py - 0.5, 9, {
                 p1Label: connection === 'BOT' ? 'BOT' : 'P2',
                 attackFlash: rivalAttackFlashRef.current,
               });
@@ -657,7 +657,7 @@ export const MultiplayerArena: React.FC<MultiplayerArenaProps> = ({
               netRef.current.sendCoopSnap(cSnap);
             } else if (!isCoopMode && tickCount % 4 === 0) {
               const timedScore = Math.max(0, sim1.depthMeters * 12 + sim1.score + sim1.parries * 250 - localTimedDeaths * 150);
-              const vSnap = encodeCompactViewport(sim1, sim1.py - 0.5, 4, {
+              const vSnap = encodeCompactViewport(sim1, sim1.py - 0.5, 9, {
                 p1Label: myChassisDef.callsign.slice(0, 6),
                 attackFlash: rivalAttackFlashRef.current,
               });
@@ -786,7 +786,9 @@ export const MultiplayerArena: React.FC<MultiplayerArenaProps> = ({
         const ctx = rivalCanvas.getContext('2d');
         if (ctx) {
           ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-          if (rivalSnapRef.current) {
+          if (!isMobile && sim2) {
+            renderSimulation(ctx, sim2, rect.width, rect.height, now / 1000, null, visualSettingsRef.current);
+          } else if (rivalSnapRef.current) {
             renderRivalMiniMonitor(ctx, rivalSnapRef.current, rect.width, rect.height, now / 1000, {
               accentColor: '#F4604F',
               label: connection === 'ONLINE' ? (peerCallsign || 'RIVAL') : connection === 'BOT' ? botDiff : 'P2',
@@ -1480,9 +1482,9 @@ export const MultiplayerArena: React.FC<MultiplayerArenaProps> = ({
   const depthDiff = hud.p1Depth - hud.p2Depth;
   const pipDimensions =
     pipMode === 'EXPANDED'
-      ? 'w-[172px] h-[126px]'
+      ? 'w-[184px] h-[278px]'
       : pipMode === 'NORMAL'
-        ? 'w-[118px] h-[88px]'
+        ? 'w-[136px] h-[206px]'
         : 'w-auto h-auto';
 
   return (
@@ -1587,9 +1589,9 @@ export const MultiplayerArena: React.FC<MultiplayerArenaProps> = ({
               onClick={() =>
                 setPipMode((m) => (m === 'NORMAL' ? 'EXPANDED' : m === 'EXPANDED' ? 'MINI' : 'NORMAL'))
               }
-              className={`absolute top-2 right-2 z-20 border-2 border-[#F4604F]/85 bg-[#090B10]/95 shadow-[0_0_16px_rgba(244,96,79,0.28)] cursor-pointer overflow-hidden transition-all ${pipDimensions}`}
+              className={`absolute top-2 right-2 z-20 flex flex-col border-2 border-[#F4604F]/85 bg-[#090B10]/95 shadow-[0_0_16px_rgba(244,96,79,0.28)] cursor-pointer overflow-hidden transition-all ${pipDimensions}`}
             >
-              <div className="px-1.5 py-0.5 bg-[#191217] border-b border-[#F4604F]/40 flex items-center justify-between gap-2 text-[8px] font-pixel">
+              <div className="px-1.5 py-0.5 bg-[#191217] border-b border-[#F4604F]/40 flex items-center justify-between gap-2 text-[8px] font-pixel shrink-0">
                 <span className="text-[#F4604F] truncate">
                   {connection === 'BOT' ? 'BOT' : peerCallsign || 'RIVAL'} · -{hud.p2Depth}m
                 </span>
@@ -1600,7 +1602,7 @@ export const MultiplayerArena: React.FC<MultiplayerArenaProps> = ({
                 )}
               </div>
               {pipMode !== 'MINI' && (
-                <div className="relative w-full h-[calc(100%-17px)]">
+                <div className="relative flex-1 min-h-0 w-full">
                   <canvas ref={rivalCanvasRef} className="w-full h-full block pixel-canvas" />
                 </div>
               )}

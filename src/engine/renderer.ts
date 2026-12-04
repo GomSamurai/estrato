@@ -3894,9 +3894,10 @@ export function renderRivalMiniMonitor(
   timeSec: number,
   opts?: { accentColor?: string; label?: string }
 ): void {
-  const rowCount = Math.max(7, snap.rows.length || 9);
+  const safeW = Math.max(1, width);
+  const safeH = Math.max(1, height);
   const vW = VIRTUAL_PLAY_W;
-  const vH = rowCount * VIRTUAL_CELL;
+  const vH = Math.max(48, Math.round((safeH / safeW) * vW));
   const [buf, v] = ensureVirtualBuffer(vW, vH);
 
   let stratum = STRATA[0];
@@ -3910,7 +3911,14 @@ export function renderRivalMiniMonitor(
   v.fillRect(0, 0, vW, vH);
 
   const leftWorldCol = getLeftWorldCol(snap.p1.px);
-  const topWorldRow = snap.topRow;
+  const visibleRows = vH / VIRTUAL_CELL;
+  const desiredTopRow = snap.p1.py - 0.5 - visibleRows * 0.44;
+  const snapStart = snap.topRow;
+  const snapEnd = snap.topRow + snap.rows.length;
+  const topWorldRow =
+    snap.rows.length >= visibleRows
+      ? Math.max(snapStart, Math.min(snapEnd - visibleRows, desiredTopRow))
+      : desiredTopRow;
   const anim4 = Math.floor(timeSec * 6) & 3;
   const fastAnim4 = Math.floor(timeSec * 14) & 3;
   const fastAnim8 = Math.floor(timeSec * 12) & 7;
@@ -3919,7 +3927,8 @@ export function renderRivalMiniMonitor(
     const worldR = snap.topRow + i;
     const rowStr = snap.rows[i];
     if (!rowStr) continue;
-    const by = i * VIRTUAL_CELL;
+    const by = Math.round((worldR - topWorldRow) * VIRTUAL_CELL);
+    if (by < -VIRTUAL_CELL || by > vH + VIRTUAL_CELL) continue;
     for (let c = 0; c < GRID_COLS; c++) {
       if (c + 1 < leftWorldCol || c > leftWorldCol + VISIBLE_COLS) continue;
       const code = rowStr.slice(c * 2, c * 2 + 2);
@@ -3928,10 +3937,11 @@ export function renderRivalMiniMonitor(
     }
   }
 
-  // Draw Rival Exo-Rig sprite offset cleanly into playfield coords (no side walls)
+  // Draw Rival Exo-Rig sprite offset cleanly into playfield coords (1:1 aspect ratio)
   const rAx = Math.round((snap.p1.px - leftWorldCol + 0.5) * VIRTUAL_CELL);
   const rAy = Math.round((snap.p1.py - 0.5 - topWorldRow) * VIRTUAL_CELL);
-  drawPixelCircle(v, rAx, rAy - 1, 14, opts?.accentColor || '#F4604F', 1);
+  const accentCol = opts?.accentColor || '#F4604F';
+  drawPixelCircle(v, rAx, rAy - 1, 14, accentCol, 1);
   const spr = getExoRigPixelSprite({
     chassis: snap.p1.chassis,
     upgrades: BASE_MP_UPGRADES,
@@ -3943,6 +3953,12 @@ export function renderRivalMiniMonitor(
     tintColor: snap.p1.hurt ? '#F43F5E' : undefined,
   });
   v.drawImage(spr, rAx - 18, rAy - 18);
+
+  const o2Ratio = Math.max(0, Math.min(1, snap.p1.o2 / 100));
+  v.fillStyle = '#09090B';
+  v.fillRect(rAx - 11, rAy + 13, 22, 4);
+  v.fillStyle = o2Ratio <= 0.25 ? '#F43F5E' : accentCol;
+  v.fillRect(rAx - 10, rAy + 14, Math.round(20 * o2Ratio), 2);
 
   if (snap.attackFlash && snap.attackFlash > 0) {
     v.fillStyle = 'rgba(250, 204, 21, 0.25)';
@@ -3967,13 +3983,13 @@ export function renderRivalMiniMonitor(
 
   ctx.save();
   ctx.imageSmoothingEnabled = false;
-  ctx.clearRect(0, 0, width, height);
-  ctx.drawImage(buf, 0, 0, width, height);
+  ctx.clearRect(0, 0, safeW, safeH);
+  ctx.drawImage(buf, 0, 0, safeW, safeH);
 
   // Subtle CRT scanlines
   ctx.fillStyle = 'rgba(0, 0, 0, 0.16)';
-  for (let sy = 0; sy < height; sy += 3) {
-    ctx.fillRect(0, sy, width, 1);
+  for (let sy = 0; sy < safeH; sy += 3) {
+    ctx.fillRect(0, sy, safeW, 1);
   }
   ctx.restore();
 }
