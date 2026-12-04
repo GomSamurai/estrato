@@ -966,6 +966,10 @@ export interface CoopPartnerState {
   dashCooldown: number;
   dashTimer: number;
   tetherCooldown: number;
+  drillCooldown: number;
+  coyoteTimer: number;
+  coyoteCellPos: { r: number; c: number } | null;
+  reviveProgress: number;
   climbStamina: number;
   climbStaminaDelay: number;
   isClimbing: boolean;

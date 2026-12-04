@@ -260,15 +260,141 @@ export interface BotDecisionResult {
   cellAction?: PartnerCellAction;
 }
 
-const BOT_PARAMS: Record<BotDifficulty, { drillPeriod: number; swapPeriod: number; parryChance: number; puzzleChance: number }> = {
-  NOVATO: { drillPeriod: 20, swapPeriod: 34, parryChance: 0.35, puzzleChance: 0.45 },
-  GEOLOGO: { drillPeriod: 13, swapPeriod: 22, parryChance: 0.72, puzzleChance: 0.78 },
-  ARQUITECTO: { drillPeriod: 9, swapPeriod: 14, parryChance: 0.94, puzzleChance: 0.96 },
+interface BotTacticalProfile {
+  drillPeriod: number;
+  swapPeriod: number;
+  parryChance: number;
+  puzzleChance: number;
+  lookahead: number;
+  avoidHazardBias: number;
+}
+
+const BOT_PARAMS: Record<BotDifficulty, BotTacticalProfile> = {
+  NOVATO: { drillPeriod: 34, swapPeriod: 52, parryChance: 0.30, puzzleChance: 0.40, lookahead: 3, avoidHazardBias: 0.65 },
+  GEOLOGO: { drillPeriod: 24, swapPeriod: 32, parryChance: 0.68, puzzleChance: 0.78, lookahead: 5, avoidHazardBias: 0.90 },
+  ARQUITECTO: { drillPeriod: 18, swapPeriod: 22, parryChance: 0.90, puzzleChance: 0.94, lookahead: 6, avoidHazardBias: 1.0 },
 };
+
+function isIndestructibleKind(kind?: string): boolean {
+  if (!kind) return false;
+  return (
+    kind === 'BEDROCK' ||
+    kind === 'RIVET' ||
+    kind === 'MONOLITH' ||
+    kind === 'PHASE_KEY' ||
+    kind === 'ELEVATOR_GATE' ||
+    kind === 'BREACH_SEAL' ||
+    kind === 'BIFURCATION_SEAL'
+  );
+}
+
+function isHardRockKind(kind?: string): boolean {
+  return kind === 'SLAG' || kind === 'CRYO_SLAG' || kind === 'HEAVY_ORE';
+}
+
+function isHazardKind(kind?: string): boolean {
+  return kind === 'MAGMA_NODE' || kind === 'GAS_POCKET' || kind === 'ACID_VAT' || kind === 'SHOCK_MINE';
+}
+
+function hasOverheadDanger(sim: EstratoSimulation, row: number, col: number): { count: number; nearestRow: number } {
+  let count = 0;
+  let nearestRow = -1;
+  for (let rr = row - 1; rr >= Math.max(sim.minPrunedRow, row - 4); rr--) {
+    const cell = sim.getCell(rr, col);
+    if (cell.state === 'FALLING' || cell.state === 'WOBBLE') {
+      count++;
+      if (nearestRow < 0) nearestRow = rr;
+    } else if (cell.state !== 'EMPTY') {
+      break;
+    }
+  }
+  return { count, nearestRow };
+}
+
+function scoreColumnForBot(
+  sim: EstratoSimulation,
+  actorRow: number,
+  actorCol: number,
+  targetCol: number,
+  actorO2: number,
+  params: BotTacticalProfile,
+  role: 'VERSUS' | 'COOP',
+  p1Row: number,
+  p1Col: number
+): number {
+  let score = -Math.abs(targetCol - actorCol) * 8;
+
+  // Penalize columns with falling/wobble overhead debris
+  const danger = hasOverheadDanger(sim, actorRow, targetCol);
+  if (danger.count > 0) {
+    score -= 85 * danger.count * params.avoidHazardBias;
+  }
+
+  // Evaluate vertical shaft potential in targetCol
+  const maxDepth = Math.min(actorRow + params.lookahead, actorRow + 6);
+  for (let rr = actorRow + 1; rr <= maxDepth; rr++) {
+    const depthWeight = 1 / (rr - actorRow);
+    const cell = sim.getCell(rr, targetCol);
+    if (sim.fluids) {
+      const f = sim.fluids.sampleAtWorld(targetCol + 0.5, rr + 0.5);
+      if (f.kind === F_WATER && f.density > 0.25) {
+        score -= 70 * depthWeight * params.avoidHazardBias;
+      }
+    }
+
+    if (cell.kind === 'OXYGEN' && cell.state !== 'EMPTY') {
+      const o2Urgency = actorO2 < 58 ? 155 : 65;
+      score += o2Urgency * depthWeight;
+      continue;
+    }
+
+    if (cell.state === 'EMPTY') {
+      score += 14 * depthWeight;
+      continue;
+    }
+
+    if (isIndestructibleKind(cell.kind)) {
+      score -= 180 * depthWeight;
+      break;
+    }
+
+    if (isHazardKind(cell.kind)) {
+      score -= 130 * depthWeight * params.avoidHazardBias;
+      break;
+    }
+
+    if (isHardRockKind(cell.kind)) {
+      // Avoid wasting O2 on SLAG / HEAVY_ORE unless trapped
+      score -= 62 * depthWeight * params.avoidHazardBias;
+      break;
+    }
+
+    // Soft mineral / collectible geode / crystal
+    score += (cell.nearMatch ? 26 : 18) * depthWeight;
+    break;
+  }
+
+  // Also notice O2 capsules at eye level
+  const eyeCell = sim.getCell(actorRow, targetCol);
+  if (eyeCell.kind === 'OXYGEN' && eyeCell.state !== 'EMPTY') {
+    score += actorO2 < 65 ? 160 : 75;
+  }
+
+  // In Co-op, gently favor staying within flanking distance of P1 (2 cols away) rather than overlapping or wandering off
+  if (role === 'COOP') {
+    const desiredCol = p1Col >= GRID_COLS / 2 ? p1Col - 2 : p1Col + 2;
+    score -= Math.abs(targetCol - desiredCol) * 3.5;
+    if (actorRow < p1Row - 3 && sim.getCell(actorRow + 1, targetCol).state === 'EMPTY') {
+      score += 22;
+    }
+  }
+
+  return score;
+}
 
 /**
  * 60 FPS deterministic algorithmic tactical AI for both Versus Rival & Co-op Partner.
- * Zero external API calls, instant local reactions.
+ * Evaluates terrain, oxygen economy, hazards, vertical leash and genuine single-block parry timing.
  */
 export function computeBotDecision(
   sim: EstratoSimulation,
@@ -294,135 +420,128 @@ export function computeBotDecision(
     tetherPressed: false,
   };
 
-  const actorRow = isPartnerEntity && sim.coopPartner ? sim.coopPartner.gridRow : Math.max(0, sim.gridRow);
-  const actorCol = isPartnerEntity && sim.coopPartner
-    ? sim.coopPartner.gridCol
-    : Math.max(0, Math.min(GRID_COLS - 1, sim.gridCol));
-  const actorO2 = isPartnerEntity && sim.coopPartner ? sim.coopPartner.oxygen : sim.oxygen;
-  const actorDashCd = isPartnerEntity && sim.coopPartner ? sim.coopPartner.dashCooldown : sim.dashCooldown;
+  const pt = isPartnerEntity ? sim.coopPartner : null;
+  const actorRow = pt ? pt.gridRow : Math.max(0, sim.gridRow);
+  const actorCol = pt ? pt.gridCol : Math.max(0, Math.min(GRID_COLS - 1, sim.gridCol));
+  const actorO2 = pt ? pt.oxygen : sim.oxygen;
+  const actorDashCd = pt ? pt.dashCooldown : sim.dashCooldown;
+  const p1Row = Math.max(0, sim.gridRow);
+  const p1Col = Math.max(1, Math.min(GRID_COLS - 2, sim.gridCol));
 
-  // 1. In Co-op: highest priority is rescuing P1 if downed!
-  if (role === 'COOP' && isPartnerEntity && sim.p1DownedTimer > 0) {
-    const p1Col = Math.max(0, Math.min(GRID_COLS - 1, sim.gridCol));
-    const p1Row = Math.max(0, sim.gridRow);
-    const dx = p1Col - actorCol;
-    const dy = p1Row - actorRow;
-    if (Math.hypot(dx, dy) > 1.8) {
-      if (dx < 0) empty.left = true;
-      else if (dx > 0) empty.right = true;
-      if (dy > 1 && tick % 10 === 0) {
-        empty.down = true;
-        empty.drillPressed = true;
-      } else if (dy < -1 && tick % 14 === 0 && (sim.coopPartner?.tetherCooldown ?? 1) === 0) {
-        return {
-          input: empty,
-          cellAction: { type: 'TETHER_AT', r: Math.max(0, p1Row + 1), c: p1Col, mode: 'ZIP_ONTOP' },
-        };
+  // Deterministic pseudo-random roll [0, 1) per tick & column so tests & play remain fair without twitch cheating
+  const pseudoRoll = ((tick * 37 + actorCol * 13 + actorRow * 7) % 100) / 100;
+
+  // 1. Genuine single-block Coyote Crush parry (only during active contact window!)
+  const inCoyoteWindow = pt ? pt.coyoteTimer > 0 : sim.coyoteCrushTimer > 0;
+  if (inCoyoteWindow) {
+    const stackedCount = pt && pt.coyoteCellPos
+      ? sim.countStackedFallingMassAbove(pt.coyoteCellPos.r, pt.coyoteCellPos.c)
+      : sim.overheadStackedCount;
+
+    if (stackedCount <= 1 && pseudoRoll < params.parryChance) {
+      if (pt) {
+        return { input: empty, cellAction: { type: 'PARRY' } };
       }
-      if (Math.abs(dx) >= 2 && actorDashCd === 0) {
-        empty.dashPressed = true;
-      }
+      empty.up = true;
+      return { input: empty };
     }
-    return { input: empty };
-  }
 
-  // 2. Check overhead falling blocks above actor
-  if (!isPartnerEntity && sim.coyoteCrushTimer > 0) {
-    if (sim.overheadStackedCount >= 2 || Math.random() > params.parryChance) {
-      const evadeDir = actorCol <= 1 ? 1 : actorCol >= GRID_COLS - 2 ? -1 : tick % 2 === 0 ? -1 : 1;
+    // Missed parry or lethal 2+ stack -> try emergency lateral dash/sidestep
+    const leftSafe = actorCol > 1 && sim.getCell(actorRow, actorCol - 1).state === 'EMPTY';
+    const rightSafe = actorCol < GRID_COLS - 2 && sim.getCell(actorRow, actorCol + 1).state === 'EMPTY';
+    if (leftSafe || rightSafe) {
+      const evadeDir = leftSafe && (!rightSafe || tick % 2 === 0) ? -1 : 1;
       if (evadeDir < 0) empty.left = true;
       else empty.right = true;
       if (actorDashCd === 0) empty.dashPressed = true;
-      return { input: empty };
     }
-    empty.up = true;
     return { input: empty };
   }
 
-  // Detect falling stack / single rock directly above actor column
-  let fallingCount = 0;
-  let nearestFallRow = -1;
-  for (let rr = actorRow - 1; rr >= Math.max(sim.minPrunedRow, actorRow - 4); rr--) {
-    const cell = sim.getCell(rr, actorCol);
-    if (cell.state === 'FALLING' || cell.state === 'WOBBLE') {
-      fallingCount++;
-      if (nearestFallRow < 0) nearestFallRow = rr;
-    } else if (cell.state !== 'EMPTY') {
-      break;
-    }
-  }
-  if (fallingCount > 0) {
-    const dist = actorRow - nearestFallRow;
-    if (isPartnerEntity && fallingCount === 1 && dist <= 1 && Math.random() < params.parryChance) {
-      return { input: empty, cellAction: { type: 'PARRY' } };
-    }
-    // Sidestep or dash away from collapse lane
-    const leftFree = actorCol > 1 && sim.getCell(actorRow, actorCol - 1).state === 'EMPTY';
-    const rightFree = actorCol < GRID_COLS - 2 && sim.getCell(actorRow, actorCol + 1).state === 'EMPTY';
+  // 2. Evade falling debris before impact when safe side lane exists (NEVER blind remote parry!)
+  const overhead = hasOverheadDanger(sim, actorRow, actorCol);
+  if (overhead.count > 0) {
+    const leftFree =
+      actorCol > 1 &&
+      sim.getCell(actorRow, actorCol - 1).state === 'EMPTY' &&
+      hasOverheadDanger(sim, actorRow, actorCol - 1).count === 0;
+    const rightFree =
+      actorCol < GRID_COLS - 2 &&
+      sim.getCell(actorRow, actorCol + 1).state === 'EMPTY' &&
+      hasOverheadDanger(sim, actorRow, actorCol + 1).count === 0;
     if (leftFree || rightFree) {
       const dir = leftFree && (!rightFree || tick % 2 === 0) ? -1 : 1;
       if (dir < 0) empty.left = true;
       else empty.right = true;
-      if (actorDashCd === 0 && fallingCount >= 2) {
+      if (actorDashCd === 0 && overhead.count >= 2) {
         empty.dashPressed = true;
       }
       return { input: empty };
     }
   }
 
-  // 3. Versus Overdrive trigger
+  // 3. In Co-op: priority rescue when P1 is downed — move to P1 cleanly without teleporting
+  if (role === 'COOP' && pt && sim.p1DownedTimer > 0) {
+    const dx = p1Col - actorCol;
+    const dy = p1Row - actorRow;
+    const dist = Math.hypot(dx, dy);
+    if (dist <= 2.2) {
+      // Hold proximity right next to P1 to complete the 1.5s revival bar
+      return { input: empty };
+    }
+    if (dx < 0) empty.left = true;
+    else if (dx > 0) empty.right = true;
+
+    const sideCol = Math.max(0, Math.min(GRID_COLS - 1, actorCol + Math.sign(dx)));
+    const sideCell = sim.getCell(actorRow, sideCol);
+    const belowCell = sim.getCell(actorRow + 1, actorCol);
+    if (dx !== 0 && sideCell.state !== 'EMPTY' && !isIndestructibleKind(sideCell.kind) && !isHazardKind(sideCell.kind)) {
+      if (tick % params.drillPeriod === 0 && pt.drillCooldown === 0) {
+        empty.drillPressed = true;
+      }
+    } else if (dy > 0 && belowCell.state !== 'EMPTY' && !isIndestructibleKind(belowCell.kind) && !isHazardKind(belowCell.kind)) {
+      empty.down = true;
+      if (tick % params.drillPeriod === 0 && pt.drillCooldown === 0) {
+        empty.drillPressed = true;
+      }
+    }
+    return { input: empty };
+  }
+
+  // 4. Versus Overdrive trigger
   if (!isPartnerEntity && sim.overdrive >= 100 && sim.overdriveTimer === 0) {
     empty.overdrivePressed = true;
   }
 
-  // 4. Seek O2 capsule when oxygen < 58%
-  let goalCol: number | null = null;
-  if (actorO2 < 58) {
-    for (let rr = Math.max(0, actorRow - 2); rr <= actorRow + 7; rr++) {
-      for (let cc = 1; cc < GRID_COLS - 1; cc++) {
-        if (sim.getCell(rr, cc).kind === 'OXYGEN') {
-          goalCol = cc;
-          break;
-        }
-      }
-      if (goalCol !== null) break;
+  // 5. Smart tactical column scoring within reachable radius [-3..+3]
+  const minC = Math.max(1, actorCol - 3);
+  const maxC = Math.min(GRID_COLS - 2, actorCol + 3);
+  let bestCol = actorCol;
+  let bestScore = -Infinity;
+  for (let cc = minC; cc <= maxC; cc++) {
+    const s = scoreColumnForBot(sim, actorRow, actorCol, cc, actorO2, params, role, p1Row, p1Col);
+    if (s > bestScore) {
+      bestScore = s;
+      bestCol = cc;
     }
   }
 
-  // 5. In Co-op, stay roughly near P1's depth & flank lane (+2 or -2 cols from P1)
-  if (goalCol === null && role === 'COOP' && isPartnerEntity) {
-    const p1Row = Math.max(0, sim.gridRow);
-    const p1Col = Math.max(1, Math.min(GRID_COLS - 2, sim.gridCol));
-    if (actorRow < p1Row - 3) {
-      empty.down = true;
-      if (tick % params.drillPeriod === 0) empty.drillPressed = true;
-      return { input: empty };
-    }
-    if (actorRow > p1Row + 4 && (sim.coopPartner?.tetherCooldown ?? 1) === 0) {
-      return {
-        input: empty,
-        cellAction: { type: 'TETHER_AT', r: p1Row + 1, c: p1Col, mode: 'ZIP_ONTOP' },
-      };
-    }
-    const desiredCol = p1Col >= GRID_COLS / 2 ? p1Col - 2 : p1Col + 2;
-    if (Math.abs(actorCol - desiredCol) >= 2) {
-      goalCol = Math.max(1, Math.min(GRID_COLS - 2, desiredCol));
-    }
-  }
+  // 6. Co-op Vertical Discipline: NEVER dig downward past P1 + 2 rows (zero teleport, wait alongside P1!)
+  const waitingForP1 = role === 'COOP' && isPartnerEntity && actorRow >= p1Row + 2;
 
-  // 6. Smart puzzle scan: swap nearMatch clusters when available
+  // 7. Smart puzzle scan: swap nearMatch clusters when standing on stable ground
   if (tick % params.swapPeriod === 0 && ((tick * 17) % 100) / 100 < params.puzzleChance) {
     const below = sim.getCell(actorRow + 1, actorCol);
     const bLeft = actorCol > 1 ? sim.getCell(actorRow + 1, actorCol - 1) : null;
     const bRight = actorCol < GRID_COLS - 2 ? sim.getCell(actorRow + 1, actorCol + 1) : null;
-    if (bLeft && bLeft.nearMatch && below.color >= 0) {
+    if (bLeft && bLeft.nearMatch && below.color >= 0 && !isHazardKind(below.kind) && !isHazardKind(bLeft.kind)) {
       if (isPartnerEntity) {
         return { input: empty, cellAction: { type: 'SWAP_AT', r: actorRow + 1, c: actorCol, dx: -1, dy: 0 } };
       }
       empty.swapLeftPressed = true;
       return { input: empty };
     }
-    if (bRight && bRight.nearMatch && below.color >= 0) {
+    if (bRight && bRight.nearMatch && below.color >= 0 && !isHazardKind(below.kind) && !isHazardKind(bRight.kind)) {
       if (isPartnerEntity) {
         return { input: empty, cellAction: { type: 'SWAP_AT', r: actorRow + 1, c: actorCol, dx: 1, dy: 0 } };
       }
@@ -431,20 +550,45 @@ export function computeBotDecision(
     }
   }
 
-  // 7. Movement toward goalCol or rhythmic prospecting
-  if (goalCol !== null) {
-    if (goalCol < actorCol) empty.left = true;
-    else if (goalCol > actorCol) empty.right = true;
-    else empty.down = true;
-  } else {
-    const phase = Math.floor(tick / 28) % 4;
-    if (phase === 1 && actorCol < GRID_COLS - 2) empty.right = true;
-    else if (phase === 3 && actorCol > 1) empty.left = true;
+  // 8. Move or drill thoughtfully (never blindly drilling hard rock/hazards unless trapped!)
+  const canDrillNow = tick % params.drillPeriod === 0 && (!pt || pt.drillCooldown === 0);
+  if (bestCol !== actorCol) {
+    const stepDir = bestCol < actorCol ? -1 : 1;
+    const nextCol = actorCol + stepDir;
+    const sideCell = sim.getCell(actorRow, nextCol);
+    const stepUpEmpty =
+      actorRow > 0 &&
+      sim.getCell(actorRow - 1, actorCol).state === 'EMPTY' &&
+      sim.getCell(actorRow - 1, nextCol).state === 'EMPTY';
+
+    if (stepDir < 0) empty.left = true;
+    else empty.right = true;
+
+    if (
+      sideCell.state !== 'EMPTY' &&
+      !stepUpEmpty &&
+      !isIndestructibleKind(sideCell.kind) &&
+      !isHazardKind(sideCell.kind) &&
+      (!isHardRockKind(sideCell.kind) || pseudoRoll > params.avoidHazardBias)
+    ) {
+      if (canDrillNow) empty.drillPressed = true;
+    }
+    return { input: empty };
   }
 
-  if (tick % params.drillPeriod === 0) {
-    empty.down = true;
-    empty.drillPressed = true;
+  // Best column is current column: dig down only if safe & allowed by Co-op leash
+  if (!waitingForP1) {
+    const below = sim.getCell(actorRow + 1, actorCol);
+    if (below.state !== 'EMPTY' && !isIndestructibleKind(below.kind)) {
+      const dangerousBelow = isHazardKind(below.kind) || isHardRockKind(below.kind);
+      // Allow drill if soft rock, O2 capsule, or completely boxed-in (bestCol had no better lane)
+      if (!dangerousBelow || pseudoRoll > params.avoidHazardBias || bestScore < -40) {
+        empty.down = true;
+        if (canDrillNow) {
+          empty.drillPressed = true;
+        }
+      }
+    }
   }
 
   return { input: empty };

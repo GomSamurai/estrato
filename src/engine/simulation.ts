@@ -367,6 +367,15 @@ export class EstratoSimulation {
       this.coyoteCrushTimer = 0;
       this.coyoteCrushCellPos = null;
     }
+    if (
+      this.coopPartner &&
+      this.coopPartner.coyoteCellPos &&
+      this.coopPartner.coyoteCellPos.r === r &&
+      this.coopPartner.coyoteCellPos.c === c
+    ) {
+      this.coopPartner.coyoteTimer = 0;
+      this.coopPartner.coyoteCellPos = null;
+    }
   }
 
   // Roguelite state
@@ -541,6 +550,7 @@ export class EstratoSimulation {
   private overheadHeatDecayTimer = 0;
   public coopPartner: CoopPartnerState | null = null;
   public p1DownedTimer = 0;
+  public p1ReviveProgress = 0;
   public p1DownedCause: 'APLASTAMIENTO' | 'ASFIXIA' | 'SINGULARIDAD' = 'APLASTAMIENTO';
   public coopSynergyCount = 0;
   public coopRescueCount = 0;
@@ -1626,6 +1636,10 @@ export class EstratoSimulation {
       dashCooldown: 0,
       dashTimer: 0,
       tetherCooldown: 0,
+      drillCooldown: 0,
+      coyoteTimer: 0,
+      coyoteCellPos: null,
+      reviveProgress: 0,
       climbStamina: 100,
       climbStaminaDelay: 0,
       isClimbing: false,
@@ -1643,6 +1657,7 @@ export class EstratoSimulation {
     this.finished = false;
     this.summary = null;
     this.p1DownedTimer = 0;
+    this.p1ReviveProgress = 0;
     this.coyoteCrushTimer = 0;
     this.coyoteCrushCellPos = null;
     this.invulnTimer = 90;
@@ -1661,8 +1676,30 @@ export class EstratoSimulation {
     this.addFloatingText(this.px + 0.5, this.py - 1.2, 'REAPARICIÓN TÁCTICA', '+80% O₂', '#38BDF8');
   }
 
+  private downPartner(cause: 'APLASTAMIENTO' | 'ASFIXIA'): void {
+    const pt = this.coopPartner;
+    if (!pt || this.finished) return;
+    pt.coyoteTimer = 0;
+    pt.coyoteCellPos = null;
+    pt.reviveProgress = 0;
+    if (this.p1DownedTimer > 0) {
+      this.coopDownedFinalizing = true;
+      this.triggerDeath(cause);
+      this.coopDownedFinalizing = false;
+      return;
+    }
+    pt.state = 'downed';
+    pt.downedTimer = 1080;
+    pt.hurtFlashTimer = 16;
+    const pCol = Math.max(0, Math.min(GRID_COLS - 1, Math.round(pt.px)));
+    soundEngine.playFallImpact(0.95, pCol);
+    const title = cause === 'ASFIXIA' ? `¡${pt.label} SIN O₂!` : `¡${pt.label} APLASTADO!`;
+    this.addFloatingText(pt.px + 0.5, pt.py - 1.2, title, 'ACÉRCATE 1.5s (18s)', '#F43F5E');
+  }
+
   public drillCellForPartner(r: number, c: number, partner: CoopPartnerState): boolean {
     if (r < this.minPrunedRow || c < 0 || c >= GRID_COLS) return false;
+    if (partner.drillCooldown > 0) return false;
     const target = this.getCell(r, c);
     if (
       target.state === 'EMPTY' ||
@@ -1670,16 +1707,30 @@ export class EstratoSimulation {
       target.state === 'IGNITING' ||
       target.kind === 'RIVET' ||
       target.kind === 'MONOLITH' ||
-      target.kind === 'BEDROCK' ||
       target.kind === 'PHASE_KEY' ||
-      target.kind === 'ELEVATOR_GATE'
+      target.kind === 'ELEVATOR_GATE' ||
+      target.kind === 'BREACH_SEAL' ||
+      target.kind === 'BIFURCATION_SEAL'
     ) {
       return false;
     }
+
+    // Co-op mutual vertical leash: partner cannot dig further down when 5+ rows ahead of P1
+    const ptRow = Math.max(0, Math.floor(partner.py - 0.45));
+    const p1Row = Math.max(0, Math.floor(this.py - 0.45));
+    if (this.p1DownedTimer === 0 && r > ptRow && ptRow - p1Row >= 5) {
+      if (this.frameCount % 45 === 0) {
+        soundEngine.playThermalDud();
+        this.addFloatingText(partner.px + 0.5, partner.py - 1.2, `${partner.label} ESPERANDO`, 'LÍMITE 5m', '#FACC15');
+      }
+      return false;
+    }
+
     if (target.kind === 'OXYGEN') {
       const ptDef = CHASSIS_LIST.find((ch) => ch.id === partner.chassis) || CHASSIS_LIST[0];
       const heal = 16 + (ptDef.o2CapsuleBonus ?? 0);
       this.setCell(r, c, makeEmptyCell());
+      partner.drillCooldown = 10;
       partner.oxygen = Math.min(partner.maxOxygen, partner.oxygen + heal);
       const sharedHeal = Math.round(heal * 0.6);
       this.oxygen = Math.min(this.maxOxygen, this.oxygen + sharedHeal);
@@ -1688,6 +1739,46 @@ export class EstratoSimulation {
       this.recomputeClustersAndSupport();
       return true;
     }
+
+    partner.drillCooldown = 12;
+
+    // Real hazard interactions — reckless drilling hurts partner O2 and triggers real hazards
+    if (target.kind === 'MAGMA_NODE' || target.kind === 'GAS_POCKET' || target.kind === 'ACID_VAT' || target.kind === 'SHOCK_MINE') {
+      if (target.kind === 'MAGMA_NODE') this.triggerMagmaNode(r, c);
+      else if (target.kind === 'GAS_POCKET') this.triggerGasPocket(r, c);
+      else if (target.kind === 'ACID_VAT') this.triggerAcidMelt(r, c);
+      else this.disarmShockMine(r, c);
+
+      if (target.kind !== 'SHOCK_MINE') {
+        partner.oxygen = Math.max(0, partner.oxygen - 12);
+        partner.hurtFlashTimer = 14;
+        this.addFloatingText(partner.px + 0.5, partner.py - 1.1, `-12% O₂ (${partner.label})`, '¡PELIGRO!', '#FB7185');
+        if (partner.oxygen <= 0) {
+          this.downPartner('ASFIXIA');
+        }
+      }
+      this.recomputeClustersAndSupport();
+      return true;
+    }
+
+    // Hard rock / SLAG / BEDROCK O2 penalty (matching P1 rules)
+    if (target.kind === 'BEDROCK') {
+      if (!target.maxHp) target.maxHp = 14;
+      partner.oxygen = Math.max(0, partner.oxygen - 2);
+      partner.hurtFlashTimer = 4;
+    } else if (target.kind === 'SLAG' || target.kind === 'CRYO_SLAG' || target.kind === 'HEAVY_ORE') {
+      partner.oxygen = Math.max(0, partner.oxygen - 4);
+      partner.hurtFlashTimer = 6;
+    } else {
+      partner.oxygen = Math.max(0, partner.oxygen - 0.8);
+    }
+
+    if (partner.oxygen <= 0) {
+      soundEngine.playThermalDud();
+      this.downPartner('ASFIXIA');
+      return true;
+    }
+
     target.hp = Math.max(0, (target.hp || 1) - 1);
     target.hitFlash = 5;
     if (target.hp <= 0) {
@@ -1702,7 +1793,7 @@ export class EstratoSimulation {
       this.checkIgnitions(1);
     } else {
       soundEngine.playDrill(true, 1);
-      this.spawnParticles(c + 0.5, r + 0.5, '#FACC15', 4);
+      this.spawnParticles(c + 0.5, r + 0.5, target.kind === 'SLAG' ? '#F97316' : '#FACC15', 4);
     }
     return true;
   }
@@ -1745,6 +1836,7 @@ export class EstratoSimulation {
     if (pt.dashCooldown > 0) pt.dashCooldown--;
     if (pt.dashTimer > 0) pt.dashTimer--;
     if (pt.tetherCooldown > 0) pt.tetherCooldown--;
+    if (pt.drillCooldown > 0) pt.drillCooldown--;
     if (pt.climbStaminaDelay > 0) {
       pt.climbStaminaDelay--;
     } else if (pt.climbStamina < 100) {
@@ -1759,19 +1851,27 @@ export class EstratoSimulation {
       if (pt.activeBeam.life <= 0) pt.activeBeam = null;
     }
 
-    // Downed stasis & mutual rescue checks
+    // Downed stasis & mutual 1.5s proximity rescue checks
     if (pt.state === 'downed') {
       pt.downedTimer--;
       const distToP1 = Math.hypot(pt.px - this.px, pt.py - this.py);
-      if (this.p1DownedTimer === 0 && distToP1 <= 2.2) {
-        pt.state = 'idle';
-        pt.downedTimer = 0;
-        pt.oxygen = Math.max(pt.oxygen, Math.round(pt.maxOxygen * 0.5));
-        pt.invulnTimer = 75;
-        this.coopRescueCount++;
-        soundEngine.playParry();
-        this.addFloatingText(pt.px + 0.5, pt.py - 1.2, `¡${pt.label} REANIMADO!`, '+50% O₂', '#A3E635');
-        return;
+      if (this.p1DownedTimer === 0 && distToP1 <= 2.4) {
+        pt.reviveProgress++;
+        if (pt.reviveProgress >= 90) {
+          pt.state = 'idle';
+          pt.downedTimer = 0;
+          pt.reviveProgress = 0;
+          pt.coyoteTimer = 0;
+          pt.coyoteCellPos = null;
+          pt.oxygen = Math.max(pt.oxygen, Math.round(pt.maxOxygen * 0.5));
+          pt.invulnTimer = 75;
+          this.coopRescueCount++;
+          soundEngine.playParry();
+          this.addFloatingText(pt.px + 0.5, pt.py - 1.2, `¡${pt.label} REANIMADO!`, '+50% O₂', '#A3E635');
+          return;
+        }
+      } else {
+        pt.reviveProgress = Math.max(0, pt.reviveProgress - 2);
       }
       if (pt.downedTimer <= 0 || this.p1DownedTimer > 0) {
         this.coopDownedFinalizing = true;
@@ -1781,43 +1881,59 @@ export class EstratoSimulation {
       return;
     }
 
-    // Check if P1 is downed and P2 rescues P1
+    // Check if P1 is downed and P2 holds proximity for 1.5s (90 frames) to revive P1
     if (this.p1DownedTimer > 0) {
       const distToP1 = Math.hypot(pt.px - this.px, pt.py - this.py);
-      if (distToP1 <= 2.2) {
-        this.p1DownedTimer = 0;
-        this.oxygen = Math.max(this.oxygen, Math.round(this.maxOxygen * 0.5));
-        this.invulnTimer = 75;
-        pt.rescues++;
-        this.coopRescueCount++;
-        soundEngine.playParry();
-        this.addFloatingText(this.px + 0.5, this.py - 1.2, '¡P1 REANIMADO!', '+50% O₂', '#A3E635');
+      if (distToP1 <= 2.4) {
+        this.p1ReviveProgress++;
+        if (this.p1ReviveProgress >= 90) {
+          this.p1DownedTimer = 0;
+          this.p1ReviveProgress = 0;
+          this.oxygen = Math.max(this.oxygen, Math.round(this.maxOxygen * 0.5));
+          this.invulnTimer = 75;
+          pt.rescues++;
+          this.coopRescueCount++;
+          soundEngine.playParry();
+          this.addFloatingText(this.px + 0.5, this.py - 1.2, '¡P1 REANIMADO!', '+50% O₂', '#A3E635');
+        }
+      } else {
+        this.p1ReviveProgress = Math.max(0, this.p1ReviveProgress - 2);
       }
+    } else {
+      this.p1ReviveProgress = 0;
     }
 
-    // Safety tether if partner drifts too far (> 10 rows) from P1
-    if (Math.abs(pt.py - this.py) > 10.5) {
-      const safeRow = Math.max(0, Math.floor(this.py - 0.45));
-      const p1Col = Math.max(1, Math.min(GRID_COLS - 2, Math.round(this.px)));
-      const sideCol = p1Col < GRID_COLS - 2 ? p1Col + 1 : p1Col - 1;
-      this.setCell(safeRow, sideCol, makeEmptyCell());
-      pt.activeBeam = {
-        fromX: pt.px + 0.5,
-        fromY: pt.py - 0.5,
-        toX: sideCol + 0.5,
-        toY: safeRow + 0.5,
-        color: '#22D3EE',
-        life: 16,
-      };
-      pt.px = sideCol;
-      pt.py = safeRow + 1;
-      pt.gridCol = sideCol;
-      pt.targetCol = sideCol;
-      pt.gridRow = safeRow;
-      pt.targetRow = safeRow;
-      pt.vy = 0;
-      pt.state = 'idle';
-      this.addFloatingText(sideCol + 0.5, safeRow - 0.3, `ENLACE ${pt.label}`, undefined, '#22D3EE');
+    // Coyote Crush window countdown for partner (single falling block overhead)
+    if (pt.coyoteTimer > 0) {
+      if (pt.coyoteCellPos) {
+        const cCell = this.getCell(pt.coyoteCellPos.r, pt.coyoteCellPos.c);
+        const stack = this.countStackedFallingMassAbove(pt.coyoteCellPos.r, pt.coyoteCellPos.c);
+        const ptRowCheck = Math.max(0, Math.floor(pt.py - 0.45));
+        if (stack >= 2) {
+          this.setCell(pt.coyoteCellPos.r, pt.coyoteCellPos.c, makeEmptyCell());
+          this.recomputeClustersAndSupport();
+          this.downPartner('APLASTAMIENTO');
+          return;
+        }
+        if (
+          !this.isLethalFallingBlock(cCell) ||
+          Math.abs(pt.px - pt.coyoteCellPos.c) >= 0.45 ||
+          ptRowCheck > pt.coyoteCellPos.r + 1
+        ) {
+          pt.coyoteTimer = 0;
+          pt.coyoteCellPos = null;
+        } else {
+          pt.coyoteTimer--;
+          if (pt.coyoteTimer <= 0) {
+            this.setCell(pt.coyoteCellPos.r, pt.coyoteCellPos.c, makeEmptyCell());
+            this.recomputeClustersAndSupport();
+            this.downPartner('APLASTAMIENTO');
+            return;
+          }
+        }
+      } else {
+        pt.coyoteTimer = 0;
+      }
     }
 
     // Partner oxygen drain (paused during tutorial / overdrive)
@@ -1832,16 +1948,7 @@ export class EstratoSimulation {
       const drainMult = inWater ? 2.4 : 0.92;
       pt.oxygen = Math.max(0, pt.oxygen - stratum.oxygenDrain * drainMult * DT);
       if (pt.oxygen <= 0) {
-        if (this.p1DownedTimer > 0) {
-          this.coopDownedFinalizing = true;
-          this.triggerDeath('ASFIXIA');
-          this.coopDownedFinalizing = false;
-        } else {
-          pt.state = 'downed';
-          pt.downedTimer = 1080;
-          soundEngine.playFallImpact(0.9, pColNow);
-          this.addFloatingText(pt.px + 0.5, pt.py - 1.2, `¡${pt.label} SIN O₂!`, 'RESCATE 18s', '#F43F5E');
-        }
+        this.downPartner('ASFIXIA');
         return;
       }
     }
@@ -1867,22 +1974,22 @@ export class EstratoSimulation {
     // Handle direct cellAction (from Guest touch or Bot AI)
     if (cellAction) {
       if (cellAction.type === 'PARRY') {
-        for (let rr = curR - 1; rr >= Math.max(this.minPrunedRow, curR - 2); rr--) {
-          const blk = this.getCell(rr, curC);
-          if (this.isLethalFallingBlock(blk)) {
-            const stack = this.countStackedFallingMassAbove(rr, curC);
-            if (stack === 1) {
-              this.setCell(rr, curC, makeEmptyCell());
-              pt.invulnTimer = Math.max(pt.invulnTimer, 10);
-              pt.actionPose = 'PARRY_SLASH';
-              pt.actionPoseTimer = 10;
-              this.parries++;
-              soundEngine.playParry();
-              this.fx.spawnParrySlash(curC + 0.5, rr + 0.5, pt.facing);
-              this.addFloatingText(curC + 0.5, rr, `PARRY ${pt.label}!`, undefined, '#22D3EE');
-              this.recomputeClustersAndSupport();
-            }
-            break;
+        if (pt.coyoteTimer > 0 && pt.coyoteCellPos) {
+          const { r: cr, c: cc } = pt.coyoteCellPos;
+          const blk = this.getCell(cr, cc);
+          const stack = this.countStackedFallingMassAbove(cr, cc);
+          if (this.isLethalFallingBlock(blk) && stack === 1) {
+            this.setCell(cr, cc, makeEmptyCell());
+            pt.coyoteTimer = 0;
+            pt.coyoteCellPos = null;
+            pt.invulnTimer = Math.max(pt.invulnTimer, 10);
+            pt.actionPose = 'PARRY_SLASH';
+            pt.actionPoseTimer = 10;
+            this.parries++;
+            soundEngine.playParry();
+            this.fx.spawnParrySlash(cc + 0.5, cr + 0.5, pt.facing);
+            this.addFloatingText(cc + 0.5, cr, `PARRY ${pt.label}!`, undefined, '#22D3EE');
+            this.recomputeClustersAndSupport();
           }
         }
       } else if (cellAction.type === 'DETONATE') {
@@ -1911,6 +2018,7 @@ export class EstratoSimulation {
         }
       } else if (cellAction.type === 'TETHER_AT' && pt.tetherCooldown === 0 && pt.climbStamina >= 20) {
         const { r: tr, c: tc, mode } = cellAction;
+        const p1RowNow = Math.max(0, Math.floor(this.py - 0.45));
         if (Math.hypot(tc - curC, tr - curR) <= 5.5 && tr >= this.minPrunedRow && tc >= 0 && tc < GRID_COLS) {
           const destR =
             mode === 'ZIP_ONTOP' && isPassableForPlayer(this.getCell(tr - 1, tc), phasesIgniting)
@@ -1919,7 +2027,8 @@ export class EstratoSimulation {
                 ? tr
                 : curR;
           const destC = destR !== curR || tc !== curC ? tc : curC;
-          if (isPassableForPlayer(this.getCell(destR, destC), phasesIgniting)) {
+          const violatesLeash = this.p1DownedTimer === 0 && destR - p1RowNow > 5;
+          if (!violatesLeash && isPassableForPlayer(this.getCell(destR, destC), phasesIgniting)) {
             pt.tetherCooldown = 120;
             pt.climbStamina = Math.max(0, pt.climbStamina - 24);
             pt.climbStaminaDelay = 55;
@@ -2067,21 +2176,27 @@ export class EstratoSimulation {
     pt.gridRow = Math.max(0, Math.floor(pt.py - 0.45));
     pt.targetRow = pt.gridRow;
 
-    // Overhead parry / crush collision on partner
+    // Overhead parry / coyote crush check on partner
     const checkR = pt.gridRow;
     const checkC = pt.gridCol;
     const headAbove = this.getCell(checkR - 1, checkC);
     const headInside = this.getCell(checkR, checkC);
     const crushingCell = this.isLethalFallingBlock(headInside)
       ? { r: checkR, c: checkC, cell: headInside }
-      : this.isLethalFallingBlock(headAbove) && (headAbove.fallOffset || 0) > 0.55
+      : this.isLethalFallingBlock(headAbove) && (headAbove.fallOffset || 0) > 0.45
         ? { r: checkR - 1, c: checkC, cell: headAbove }
         : null;
 
     if (crushingCell && pt.invulnTimer === 0) {
       const stack = this.countStackedFallingMassAbove(crushingCell.r, crushingCell.c);
-      if (input.up && stack === 1) {
+      if (stack >= 2) {
         this.setCell(crushingCell.r, crushingCell.c, makeEmptyCell());
+        this.recomputeClustersAndSupport();
+        this.downPartner('APLASTAMIENTO');
+      } else if (pt.coyoteTimer > 0 && input.up && stack === 1) {
+        this.setCell(crushingCell.r, crushingCell.c, makeEmptyCell());
+        pt.coyoteTimer = 0;
+        pt.coyoteCellPos = null;
         pt.invulnTimer = 8;
         pt.actionPose = 'PARRY_SLASH';
         pt.actionPoseTimer = 10;
@@ -2090,20 +2205,11 @@ export class EstratoSimulation {
         this.fx.spawnParrySlash(checkC + 0.5, crushingCell.r + 0.5, pt.facing);
         this.addFloatingText(checkC + 0.5, crushingCell.r, `PARRY ${pt.label}!`, undefined, '#22D3EE');
         this.recomputeClustersAndSupport();
-      } else {
-        this.setCell(crushingCell.r, crushingCell.c, makeEmptyCell());
-        this.recomputeClustersAndSupport();
-        if (this.p1DownedTimer > 0) {
-          this.coopDownedFinalizing = true;
-          this.triggerDeath('APLASTAMIENTO');
-          this.coopDownedFinalizing = false;
-        } else {
-          pt.state = 'downed';
-          pt.downedTimer = 1080;
-          pt.hurtFlashTimer = 16;
-          soundEngine.playFallImpact(0.95, checkC);
-          this.addFloatingText(pt.px + 0.5, pt.py - 1.2, `¡${pt.label} ABATIDO!`, 'ACÉRCATE 18s', '#F43F5E');
-        }
+      } else if (pt.coyoteTimer === 0) {
+        pt.coyoteTimer = this.getEffectiveParryFrames();
+        pt.coyoteCellPos = { r: crushingCell.r, c: crushingCell.c };
+        crushingCell.cell.crushWarnFrames = Math.max(crushingCell.cell.crushWarnFrames || 0, pt.coyoteTimer);
+        soundEngine.playParryTension();
       }
     }
   }
@@ -6089,6 +6195,18 @@ export class EstratoSimulation {
       return true;
     }
 
+    // Co-op mutual vertical leash: P1 cannot dig downward 5+ rows below active partner
+    if (this.coopPartner && this.coopPartner.state !== 'downed' && tr > pRow) {
+      const p2Row = Math.max(0, Math.floor(this.coopPartner.py - 0.45));
+      if (pRow - p2Row >= 5) {
+        soundEngine.playThermalDud();
+        if (this.frameCount % 25 === 0) {
+          this.addFloatingText(this.px + 0.5, this.py - 1.2, 'ESPERA AL COMPAÑERO', `LÍMITE 5m (${this.coopPartner.label})`, '#FACC15');
+        }
+        return false;
+      }
+    }
+
     this.activityPulseFrames = 90;
     this.playerActionsInRun++;
     this.drillAt(tr, tc, true);
@@ -8785,6 +8903,10 @@ export class EstratoSimulation {
     const pRow = Math.floor(this.py - 0.45);
     const pCol = Math.round(this.px);
     const playerTop = this.py - 0.86;
+    const pt = this.coopPartner && this.coopPartner.state !== 'downed' ? this.coopPartner : null;
+    const ptRow = pt ? Math.max(0, Math.floor(pt.py - 0.45)) : -99;
+    const ptCol = pt ? Math.max(0, Math.min(GRID_COLS - 1, Math.round(pt.px))) : -99;
+    const ptTop = pt ? pt.py - 0.86 : -99;
 
     let anyLanded = false;
     for (let r = endR; r >= startR; r--) {
@@ -8795,6 +8917,7 @@ export class EstratoSimulation {
         if (cell.state !== 'FALLING') continue;
 
         // Hold crushing cell compressed against player's top shield during Coyote Crush window
+        let pinnedOnOperator = false;
         if (
           this.coyoteCrushTimer > 0 &&
           this.coyoteCrushCellPos &&
@@ -8808,9 +8931,26 @@ export class EstratoSimulation {
           } else {
             cell.fallOffset = Math.min(Math.max(0.36, cell.fallOffset || 0.55), Math.max(0.36, playerTop - r));
             cell.crushWarnFrames = this.coyoteCrushTimer;
-            continue;
+            pinnedOnOperator = true;
           }
         }
+        if (
+          pt &&
+          pt.coyoteTimer > 0 &&
+          pt.coyoteCellPos &&
+          pt.coyoteCellPos.r === r &&
+          pt.coyoteCellPos.c === c
+        ) {
+          if (ptRow > r + 1 || Math.abs(pt.px - c) >= 0.4 || pt.py - 0.08 < r || !this.isLethalFallingBlock(cell)) {
+            pt.coyoteTimer = 0;
+            pt.coyoteCellPos = null;
+          } else {
+            cell.fallOffset = Math.min(Math.max(0.36, cell.fallOffset || 0.55), Math.max(0.36, ptTop - r));
+            cell.crushWarnFrames = Math.max(cell.crushWarnFrames || 0, pt.coyoteTimer);
+            pinnedOnOperator = true;
+          }
+        }
+        if (pinnedOnOperator) continue;
 
         // Check if Ember ignites falling block
         const emberIdx = this.emberCells.findIndex((e) => e.r === r && e.c === c);
@@ -8848,6 +8988,34 @@ export class EstratoSimulation {
           this.coyoteCrushTimer = this.getEffectiveParryFrames();
           this.coyoteCrushCellPos = { r, c };
           cell.crushWarnFrames = this.coyoteCrushTimer;
+          soundEngine.playParryTension();
+          continue;
+        }
+
+        // Partner Coyote Crush collision check (strict physical overhead contact; 2+ stacked = lethal)
+        if (
+          pt &&
+          pt.state !== 'downed' &&
+          c === ptCol &&
+          Math.abs(pt.px - c) < 0.4 &&
+          r === ptRow - 1 &&
+          cell.fallOffset > 0.35 &&
+          pt.coyoteTimer === 0 &&
+          pt.invulnTimer === 0 &&
+          this.getCell(r + 1, c).state === 'EMPTY' &&
+          this.isLethalFallingBlock(cell)
+        ) {
+          const stackedMass = this.countStackedFallingMassAbove(r, c);
+          if (stackedMass >= 2) {
+            this.setCell(r, c, makeEmptyCell());
+            this.recomputeClustersAndSupport();
+            this.downPartner('APLASTAMIENTO');
+            if (this.finished) return;
+            continue;
+          }
+          pt.coyoteTimer = this.getEffectiveParryFrames();
+          pt.coyoteCellPos = { r, c };
+          cell.crushWarnFrames = Math.max(cell.crushWarnFrames || 0, pt.coyoteTimer);
           soundEngine.playParryTension();
           continue;
         }
@@ -8892,6 +9060,31 @@ export class EstratoSimulation {
               soundEngine.playParryTension();
               break;
             }
+            if (
+              pt &&
+              pt.state !== 'downed' &&
+              c === ptCol &&
+              Math.abs(pt.px - c) < 0.4 &&
+              nextR === ptRow &&
+              this.isLethalFallingBlock(cell) &&
+              pt.coyoteTimer === 0 &&
+              pt.invulnTimer === 0
+            ) {
+              const stackedMass = this.countStackedFallingMassAbove(curRowIdx, c);
+              if (stackedMass >= 2) {
+                this.setCell(curRowIdx, c, makeEmptyCell());
+                this.recomputeClustersAndSupport();
+                this.downPartner('APLASTAMIENTO');
+                if (this.finished) return;
+                break;
+              }
+              cell.fallOffset = 0.72;
+              pt.coyoteTimer = this.getEffectiveParryFrames();
+              pt.coyoteCellPos = { r: curRowIdx, c };
+              cell.crushWarnFrames = Math.max(cell.crushWarnFrames || 0, pt.coyoteTimer);
+              soundEngine.playParryTension();
+              break;
+            }
             const targetBelow = this.getCell(nextR, c);
             if (targetBelow.state === 'EMPTY' && !(this.activeGuardian && nextR >= this.activeGuardian.arenaRow)) {
               cell.fallOffset -= 1;
@@ -8902,6 +9095,9 @@ export class EstratoSimulation {
 
               if (this.coyoteCrushCellPos && this.coyoteCrushCellPos.r === curRowIdx && this.coyoteCrushCellPos.c === c) {
                 this.coyoteCrushCellPos.r = nextR;
+              }
+              if (pt && pt.coyoteCellPos && pt.coyoteCellPos.r === curRowIdx && pt.coyoteCellPos.c === c) {
+                pt.coyoteCellPos.r = nextR;
               }
               curRowIdx = nextR;
               stepsMoved++;
@@ -8926,6 +9122,30 @@ export class EstratoSimulation {
                 this.coyoteCrushTimer = this.getEffectiveParryFrames();
                 this.coyoteCrushCellPos = { r: nextR, c };
                 movedCell.crushWarnFrames = this.coyoteCrushTimer;
+                soundEngine.playParryTension();
+                break;
+              }
+              if (
+                pt &&
+                pt.state !== 'downed' &&
+                c === ptCol &&
+                Math.abs(pt.px - c) < 0.4 &&
+                nextR === ptRow &&
+                this.isLethalFallingBlock(movedCell) &&
+                pt.coyoteTimer === 0 &&
+                pt.invulnTimer === 0
+              ) {
+                const stackedMass = this.countStackedFallingMassAbove(nextR, c);
+                if (stackedMass >= 2) {
+                  this.setCell(nextR, c, makeEmptyCell());
+                  this.recomputeClustersAndSupport();
+                  this.downPartner('APLASTAMIENTO');
+                  if (this.finished) return;
+                  break;
+                }
+                pt.coyoteTimer = this.getEffectiveParryFrames();
+                pt.coyoteCellPos = { r: nextR, c };
+                movedCell.crushWarnFrames = Math.max(movedCell.crushWarnFrames || 0, pt.coyoteTimer);
                 soundEngine.playParryTension();
                 break;
               }
@@ -11531,6 +11751,7 @@ export class EstratoSimulation {
     if (this.coopPartner && !this.coopDownedFinalizing && this.coopPartner.state !== 'downed') {
       if (this.p1DownedTimer === 0) {
         this.p1DownedTimer = 1080;
+        this.p1ReviveProgress = 0;
         this.p1DownedCause = cause;
         this.coyoteCrushTimer = 0;
         this.coyoteCrushCellPos = null;

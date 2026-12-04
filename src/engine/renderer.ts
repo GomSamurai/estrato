@@ -1886,14 +1886,26 @@ export function renderSimulation(
   if (sim.p1DownedTimer > 0) {
     const pulse = Math.floor(timeSec * 10) % 2 === 0;
     drawPixelCircle(v, playerVX, playerVY - 2, 16, pulse ? '#F43F5E' : '#FACC15', 2);
-    drawPixelText(
-      v,
-      `SOS ${Math.max(1, Math.ceil(sim.p1DownedTimer / 60))}s`,
-      playerVX,
-      Math.max(10, playerVY - 24),
-      pulse ? '#FFFFFF' : '#F43F5E',
-      { outline: '#09090B', align: 'center' }
-    );
+    if (sim.p1ReviveProgress > 0) {
+      const pct = Math.min(1, sim.p1ReviveProgress / 90);
+      v.fillStyle = '#09090B';
+      v.fillRect(playerVX - 14, Math.max(2, playerVY - 32), 28, 5);
+      v.fillStyle = '#A3E635';
+      v.fillRect(playerVX - 13, Math.max(3, playerVY - 31), Math.round(26 * pct), 3);
+      drawPixelText(v, `REANIMANDO ${Math.round(pct * 100)}%`, playerVX, Math.max(10, playerVY - 24), '#A3E635', {
+        outline: '#09090B',
+        align: 'center',
+      });
+    } else {
+      drawPixelText(
+        v,
+        `SOS ${Math.max(1, Math.ceil(sim.p1DownedTimer / 60))}s`,
+        playerVX,
+        Math.max(10, playerVY - 24),
+        pulse ? '#FFFFFF' : '#F43F5E',
+        { outline: '#09090B', align: 'center' }
+      );
+    }
   }
 
   // Co-op Partner Operator in the exact same shaft!
@@ -1938,14 +1950,26 @@ export function renderSimulation(
       if (pt.state === 'downed') {
         const pulse = Math.floor(timeSec * 10) % 2 === 0;
         drawPixelCircle(v, ptX, ptY - 1, 18, pulse ? '#F43F5E' : '#FACC15', 2);
-        drawPixelText(
-          v,
-          `${pt.label} SOS ${Math.max(1, Math.ceil(pt.downedTimer / 60))}s`,
-          ptX,
-          Math.max(10, ptY - 24),
-          pulse ? '#FFFFFF' : '#F43F5E',
-          { outline: '#09090B', align: 'center' }
-        );
+        if (pt.reviveProgress > 0) {
+          const pct = Math.min(1, pt.reviveProgress / 90);
+          v.fillStyle = '#09090B';
+          v.fillRect(ptX - 14, Math.max(2, ptY - 32), 28, 5);
+          v.fillStyle = '#A3E635';
+          v.fillRect(ptX - 13, Math.max(3, ptY - 31), Math.round(26 * pct), 3);
+          drawPixelText(v, `REANIMANDO ${Math.round(pct * 100)}%`, ptX, Math.max(10, ptY - 24), '#A3E635', {
+            outline: '#09090B',
+            align: 'center',
+          });
+        } else {
+          drawPixelText(
+            v,
+            `${pt.label} SOS ${Math.max(1, Math.ceil(pt.downedTimer / 60))}s`,
+            ptX,
+            Math.max(10, ptY - 24),
+            pulse ? '#FFFFFF' : '#F43F5E',
+            { outline: '#09090B', align: 'center' }
+          );
+        }
       } else {
         drawPixelText(v, pt.label, ptX, Math.max(8, ptY - 21), '#22D3EE', {
           outline: '#09090B',
