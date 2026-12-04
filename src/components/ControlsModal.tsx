@@ -1,12 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Keyboard, RotateCcw, SlidersHorizontal, Smartphone, Sparkles, Volume2, X } from 'lucide-react';
-import {
-  GEMINI_MODEL_PRESETS,
-  GeminiAiConfig,
-  loadGeminiConfig,
-  saveGeminiConfig,
-  testGeminiConnection,
-} from '../services/geminiAi';
+import { Keyboard, RotateCcw, SlidersHorizontal, Smartphone, Volume2, X } from 'lucide-react';
 import {
   ControlAction,
   KeyBindingPresetId,
@@ -50,16 +43,6 @@ export const ControlsModal: React.FC<ControlsModalProps> = ({
   const [section, setSection] = useState<'KEYBOARD' | 'MOBILE' | 'VISUAL'>(initialSection);
   const [listening, setListening] = useState<{ action: ControlAction; slot: 0 | 1 } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [geminiCfg, setGeminiCfg] = useState<GeminiAiConfig>(() => loadGeminiConfig());
-  const [geminiTestStatus, setGeminiTestStatus] = useState<{ ok: boolean; message: string } | null>(null);
-  const [geminiTesting, setGeminiTesting] = useState(false);
-  const [detectedModels, setDetectedModels] = useState<string[]>([]);
-
-  const updateGemini = (patch: Partial<GeminiAiConfig>) => {
-    const next = saveGeminiConfig(patch);
-    setGeminiCfg(next);
-    setGeminiTestStatus(null);
-  };
 
   const touchMode: TouchControlMode = visualSettings.touchControlMode === 'HYBRID' ? 'HYBRID' : 'GESTURES';
   const swipeDownDrill = visualSettings.swipeDownDrill !== false;
@@ -664,122 +647,6 @@ export const ControlsModal: React.FC<ControlsModalProps> = ({
                     INTRO: {visualSettings.skipIntro ? 'OFF' : 'ON'}
                   </button>
                 </div>
-              </div>
-
-              {/* Optional Gemini AI Layer */}
-              <div className="pixel-panel p-4 space-y-3 bg-[#101118] border-[#7C3AED]/50">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 font-pixel text-[11px] text-[#C084FC]">
-                    <Sparkles className="w-3.5 h-3.5" />
-                    IA GEMINI (OPCIONAL)
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      soundEngine.playUiClick();
-                      updateGemini({ enabled: !geminiCfg.enabled });
-                    }}
-                    className={`pixel-btn px-2.5 py-1 font-pixel text-[9px] cursor-pointer ${
-                      geminiCfg.enabled ? 'border-[#A3E635] text-[#A3E635]' : 'text-[#71717A]'
-                    }`}
-                  >
-                    {geminiCfg.enabled ? 'ACTIVA' : 'DESACTIVADA'}
-                  </button>
-                </div>
-                <p className="text-xs text-[#A1A1AA]">
-                  Activa transmisiones dinámicas de la <strong className="text-white">Voz del Estrato</strong> en cotas críticas y análisis táctico en Caja Negra. Tu clave solo se guarda en este dispositivo; sin ella todo funciona 100% offline.
-                </p>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <div className="space-y-1">
-                    <label className="block font-pixel text-[9px] text-[#A1A1AA]">API KEY DE GEMINI</label>
-                    <div className="flex gap-1.5">
-                      <input
-                        type="password"
-                        value={geminiCfg.apiKey}
-                        onChange={(e) => updateGemini({ apiKey: e.target.value })}
-                        placeholder="AIza..."
-                        className="w-full px-2.5 py-1.5 bg-[#09090B] border border-[#2B2D38] text-xs font-mono text-white outline-none focus:border-[#C084FC]"
-                      />
-                      {geminiCfg.apiKey && (
-                        <button
-                          type="button"
-                          onClick={() => updateGemini({ apiKey: '', enabled: false })}
-                          className="pixel-btn px-2 py-1 font-pixel text-[9px] text-[#F43F5E] cursor-pointer shrink-0"
-                        >
-                          BORRAR
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  <div className="space-y-1">
-                    <label className="block font-pixel text-[9px] text-[#A1A1AA]">PROXY VERCEL (OPCIONAL)</label>
-                    <input
-                      type="text"
-                      value={geminiCfg.proxyUrl}
-                      onChange={(e) => updateGemini({ proxyUrl: e.target.value })}
-                      placeholder="/api/gemini"
-                      className="w-full px-2.5 py-1.5 bg-[#09090B] border border-[#2B2D38] text-xs font-mono text-white outline-none focus:border-[#C084FC]"
-                    />
-                  </div>
-                </div>
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <label className="font-pixel text-[9px] text-[#A1A1AA]">MODELO:</label>
-                    <select
-                      value={geminiCfg.model}
-                      onChange={(e) => {
-                        soundEngine.playUiClick();
-                        updateGemini({ model: e.target.value });
-                      }}
-                      className="px-2 py-1 bg-[#09090B] border border-[#2B2D38] font-mono text-[11px] text-[#38BDF8] outline-none focus:border-[#C084FC] cursor-pointer"
-                    >
-                      {Array.from(
-                        new Set([
-                          'auto',
-                          ...detectedModels,
-                          ...GEMINI_MODEL_PRESETS.filter((m) => m !== 'auto'),
-                          ...(geminiCfg.model && geminiCfg.model !== 'auto' ? [geminiCfg.model] : []),
-                        ])
-                      ).map((m) => (
-                        <option key={m} value={m}>
-                          {m === 'auto' ? 'AUTO (detectar mejor)' : m}
-                        </option>
-                      ))}
-                    </select>
-                    {geminiCfg.model === 'auto' && geminiCfg.resolvedModel && (
-                      <span className="font-mono text-[10px] text-[#A3E635]">
-                        Activo: {geminiCfg.resolvedModel}
-                      </span>
-                    )}
-                  </div>
-                  <button
-                    type="button"
-                    disabled={geminiTesting}
-                    onClick={async () => {
-                      soundEngine.playUiClick();
-                      setGeminiTesting(true);
-                      const res = await testGeminiConnection(geminiCfg);
-                      if (res.availableModels && res.availableModels.length > 0) {
-                        setDetectedModels(res.availableModels);
-                      }
-                      setGeminiCfg(loadGeminiConfig());
-                      setGeminiTestStatus({ ok: res.ok, message: res.message });
-                      setGeminiTesting(false);
-                    }}
-                    className="pixel-btn px-3 py-1 border border-[#C084FC] font-pixel text-[9px] text-[#C084FC] cursor-pointer disabled:opacity-50"
-                  >
-                    {geminiTesting ? 'PROBANDO...' : 'PROBAR CONEXIÓN'}
-                  </button>
-                </div>
-                {geminiTestStatus && (
-                  <div
-                    className={`text-[11px] font-mono border-t border-[#262834] pt-2 ${
-                      geminiTestStatus.ok ? 'text-[#A3E635]' : 'text-[#FB7185]'
-                    }`}
-                  >
-                    {geminiTestStatus.message}
-                  </div>
-                )}
               </div>
             </div>
           )}
